@@ -1,27 +1,18 @@
-// Versión Arquitectura: V21.50 - Captura explícita de errores 401 en REST y Sockets con logout defensivo, apagado GPS y purga de sesión
+// Versión Arquitectura: V22.0 - Blindaje Saldo Real ($0 fallback), Idempotencia en Aceptación, Listener Atómico y Resiliencia Móvil
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\mototaxi\HomeMototaxi.jsx
+ * Ubicación: frontend/src/pages/mototaxi/HomeMototaxi.jsx
  * Misión: Dashboard táctico para conductores de Mototaxi con telemetría GPS en tiempo real,
- *          paleta de colores adaptativa (Ámbar Standby / Azul Suave Activo), integración fluida
- *          con AjustesPerfil (vía prop onUpdateSuccess), captura explícita de estado HTTP/Socket 401
- *          con ejecutor de logout defensivo (limpieza localStorage, desinstalación GPS watch, desconexión WebSocket y redirección a login),
- *          sincronización dinámica de remoción de ofertas en radar (viaje_removido_radar / HTTP 409),
- *          resiliencia ante redes inestables (timeouts, reintentos e indicador de conectividad de red),
- *          manejo reactivo de estado Offline en UI mediante event listeners 'online'/'offline',
- *          unificación atómica de edición de perfil a través de AjustesPerfil y authService,
- *          guards estrictos de validación de saldo operativo ($2.000 COP) y comisión del 10% sincronizada con tarifas V21.48 previa a la emisión Socket,
- *          limpieza atómica de hooks (watchPosition, listeners WebSocket y suscripciones Firestore)
- *          para prevención de fugas de memoria y centralización de trazabilidad mediante logger condicional.
- * UI Standard: CIMCO-UI V9.3 Pure Dark Glassmorphism (backdrop-blur-md, bg-[#121214]/80, border-white/5).
+ *          saldo sincronizado en vivo sin fallbacks ficticios, aceptación atómica idempotente,
+ *          logout defensivo 401, resiliencia ante pérdida de red y estándar visual CIMCO-UI V9.3.
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { doc, onSnapshot, collection, query, where, updateDoc, setDoc, serverTimestamp, runTransaction, getDocs } from 'firebase/firestore';
-import { db, FIRESTORE_PATHS } from '@/config/firebase'; 
+import { doc, onSnapshot, collection, query, where, updateDoc, serverTimestamp, runTransaction, getDocs } from 'firebase/firestore';
+import { db, FIRESTORE_PATHS } from '@/config/firebase';
 import { useAuth } from '@/hooks/useAuth';
 import { useWallet } from '@/hooks/useWallet';
 import { useSocket } from '@/hooks/useSocket';
-import api from '@/config/api'; 
+import api from '@/config/api';
 import { logger } from '@/utils/logger';
 import ModalCalificacion from '@/components/ModalCalificacion';
 import AjustesPerfil from '@/components/shared/AjustesPerfil';
@@ -32,8 +23,6 @@ import {
 
 /**
  * 🛡️ HELPER DE SEGURIDAD: Decodificación y Verificación Local de Expiración JWT
- * Previene llamadas HTTP innecesarias que resulten en 401 Unauthenticated.
- * Incluye padding automático Base64URL para evitar excepciones en window.atob.
  */
 const isTokenExpired = (rawToken) => {
   if (!rawToken || typeof rawToken !== 'string') return true;
@@ -44,8 +33,7 @@ const isTokenExpired = (rawToken) => {
     const base64 = payloadBase64.padEnd(payloadBase64.length + (4 - payloadBase64.length % 4) % 4, '=');
     const decodedJson = JSON.parse(window.atob(base64));
     if (!decodedJson || !decodedJson.exp) return false;
-    
-    // Margen de seguridad de 10 segundos ante desfaces de reloj
+
     const currentTimeInSeconds = Math.floor(Date.now() / 1000);
     return decodedJson.exp <= (currentTimeInSeconds + 10);
   } catch (err) {
@@ -54,36 +42,42 @@ const isTokenExpired = (rawToken) => {
   }
 };
 
+// 🔑 Helper de Generación de Claves de Idempotencia (UUID v4)
+const generarIdempotencyKey = () => {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  return `ik_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
+};
+
 const UMBRAL_MINIMO_COP = 2000;
-const OPENSTREETMAP_TILE_URL = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
 
 export default function HomeMototaxi() {
-  // 🛡️ ESTADOS DEL OPERADOR Y LOGÍSTICA DEL SISTEMA
-  const { user, logout } = useAuth(); 
+  const { user, logout } = useAuth();
   const { walletData } = useWallet();
   const { socket, isConnected } = useSocket();
 
   const nombreInicialFallback = user?.email ? user.email.split('@')[0].toUpperCase() : "CIMCO CONDUCTOR";
-  const [nombreConductor, setNombreConductor] = useState(nombreInicialFallback); 
+  const [nombreConductor, setNombreConductor] = useState(nombreInicialFallback);
 
   const [isOnline, setIsOnline] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [solicitudViaje, setSolicitudViaje] = useState(null); // Alerta Socket entrante
-  const [servicioActivo, setServicioActivo] = useState(null); // Documento activo en Firestore
+  const [solicitudViaje, setSolicitudViaje] = useState(null);
+  const [servicioActivo, setServicioActivo] = useState(null);
   const [ofertasDisponibles, setOfertasDisponibles] = useState([]);
   const [cargandoOfertas, setCargandoOfertas] = useState(true);
-  const [coords, setCoords] = useState({ lat: 9.5610, lng: -73.3332 }); // Default: La Jagua de Ibirico
+  const [coords, setCoords] = useState({ lat: 9.5610, lng: -73.3332 }); // La Jagua de Ibirico
   const [mostrarModalCalificacion, setMostrarModalCalificacion] = useState(false);
   const [datosParaCalificar, setDatosParaCalificar] = useState(null);
   const [errorInterno, setErrorInterno] = useState(null);
+  const [saldoEnVivo, setSaldoEnVivo] = useState(null);
 
-  // 🌐 Estado de Conectividad a Internet (Manejo de Estado Offline en UI)
+  // 🌐 Estado de Conectividad a Internet
   const [isNetworkOnline, setIsNetworkOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
-  // 📝 Estado Unificado para la Vista Completa AjustesPerfil
+  // 📝 Estado Unificado para AjustesPerfil
   const [modoEdicionAjustes, setModoEdicionAjustes] = useState(false);
 
-  // Formulario de Datos Personales y del Vehículo (Sincronización Local)
   const [formData, setFormData] = useState({
     nombre: '',
     telefono: '',
@@ -94,22 +88,21 @@ export default function HomeMototaxi() {
   });
 
   // 📜 Estados para Navegación e Historial
-  const [activeTab, setActiveTab] = useState('radar'); // 'radar' | 'historial' | 'billetera'
+  const [activeTab, setActiveTab] = useState('radar');
   const [historial, setHistorial] = useState([]);
   const [cargandoHistorial, setCargandoHistorial] = useState(false);
 
-  // Referencias para control de Telemetría GPS y Desacoplamiento de Efectos
   const geoWatchRef = useRef(null);
   const formDataRef = useRef(formData);
   const conductorIdRef = useRef(null);
   const servicioActivoRef = useRef(servicioActivo);
   const solicitudViajeRef = useRef(solicitudViaje);
   const socketRef = useRef(socket);
+  const acceptLockRef = useRef(false);
 
-  // Recuperación estricta sin ID predeterminado MOCK
-  const conductorId = user?.uid || user?.id || user?._id || localStorage.getItem('conductorId'); 
+  const conductorId = user?.uid || user?.id || user?._id || localStorage.getItem('conductorId');
 
-  // Listener para detección en tiempo real de cobertura / estado de red local (Manejo de estado Offline)
+  // Monitoreo de red móvil (Online / Offline)
   useEffect(() => {
     const handleOnline = () => {
       logger.log("🌐 [CIMCO-NETWORK] Conexión a red restablecida.");
@@ -129,47 +122,45 @@ export default function HomeMototaxi() {
     };
   }, []);
 
-  // Sincronizar referencias persistentes para evitar re-suscripciones innecesarias en Socket.io
-  useEffect(() => {
-    formDataRef.current = formData;
-  }, [formData]);
+  useEffect(() => { formDataRef.current = formData; }, [formData]);
+  useEffect(() => { conductorIdRef.current = conductorId; }, [conductorId]);
+  useEffect(() => { servicioActivoRef.current = servicioActivo; }, [servicioActivo]);
+  useEffect(() => { solicitudViajeRef.current = solicitudViaje; }, [solicitudViaje]);
+  useEffect(() => { socketRef.current = socket; }, [socket]);
 
-  useEffect(() => {
-    conductorIdRef.current = conductorId;
-  }, [conductorId]);
+  // 💰 Resolución estricta de saldo real (Fallback $0 COP para impedir operación sin fondos)
+  const saldoBase =
+    saldoEnVivo ??
+    user?.saldoWallet ??
+    user?.billetera?.saldo ??
+    user?.saldo ??
+    walletData?.saldo ??
+    walletData?.balance ??
+    0;
 
-  useEffect(() => {
-    servicioActivoRef.current = servicioActivo;
-  }, [servicioActivo]);
-
-  useEffect(() => {
-    solicitudViajeRef.current = solicitudViaje;
-  }, [solicitudViaje]);
-
-  useEffect(() => {
-    socketRef.current = socket;
-  }, [socket]);
-
-  // Mapeo seguro con fallback de $20.000 COP en caso de indeterminación
-  const saldoEfectivo = Number(
-    user?.saldoWallet ?? 
-    user?.billetera?.saldo ?? 
-    user?.saldo ?? 
-    walletData?.saldo ?? 
-    walletData?.balance ?? 
-    20000
-  );
-
+  const saldoEfectivo = Math.max(0, Math.round(Number(saldoBase) || 0));
   const puedeOperar = saldoEfectivo >= UMBRAL_MINIMO_COP;
 
-  // 🛡️ Guarda de seguridad: Desconecta el estado online si no existe ID de conductor válido
+  // Cálculo dinámico de comisión según modalidad operativa
+  const calcularComisionServicio = useCallback((valorCarrera) => {
+    const modalidadUpper = (formDataRef.current?.modalidad || '').toUpperCase();
+    if (modalidadUpper.includes('CARGA')) return 500;
+    if (modalidadUpper.includes('INTERMUNICIPAL')) return 0;
+    return Math.round(Number(valorCarrera || 0) * 0.10);
+  }, []);
+
+  // 🛡️ Guarda de seguridad: Desconecta si no hay ID válido o si el saldo cae bajo $2.000 COP estando libre
   useEffect(() => {
     if (!conductorId) {
       setIsOnline(false);
+      return;
     }
-  }, [conductorId]);
+    if (isOnline && !puedeOperar && !servicioActivo) {
+      setErrorInterno("⚠️ Saldo inferior a $2.000 COP. Radar pausado hasta realizar una recarga.");
+      setIsOnline(false);
+    }
+  }, [conductorId, isOnline, puedeOperar, servicioActivo]);
 
-  // Carga de datos iniciales del usuario
   useEffect(() => {
     if (user) {
       const nombreCarga = user?.nombre || user?.displayName || user?.nombreCompleto || nombreInicialFallback;
@@ -186,12 +177,12 @@ export default function HomeMototaxi() {
   }, [user, nombreInicialFallback]);
 
   // ==================================================================
-  // 1. ESCUCHA REACTIVA DE IDENTIDAD EN FIRESTORE (CON CLEANUP)
+  // 1. ESCUCHA REACTIVA DE IDENTIDAD Y SALDO EN FIRESTORE
   // ==================================================================
   useEffect(() => {
     let unsubscribe = null;
     if (!user?.uid) return;
-    
+
     const pathConductores = FIRESTORE_PATHS?.conductores || FIRESTORE_PATHS?.usuarios || 'usuarios';
     const conductorRef = doc(db, pathConductores, user.uid);
 
@@ -199,7 +190,12 @@ export default function HomeMototaxi() {
       if (docSnap.exists()) {
         const data = docSnap.data();
         const nombreCompleto = data?.nombre || data?.displayName || data?.nombreCompleto || nombreInicialFallback;
-        
+
+        if (data?.saldo !== undefined || data?.billetera?.saldo !== undefined) {
+          const saldoDoc = Math.round(Number(data?.saldo ?? data?.billetera?.saldo ?? 0));
+          setSaldoEnVivo(saldoDoc);
+        }
+
         setNombreConductor(nombreCompleto.toUpperCase());
         setFormData((prev) => ({
           ...prev,
@@ -216,9 +212,7 @@ export default function HomeMototaxi() {
     });
 
     return () => {
-      if (unsubscribe) {
-        unsubscribe();
-      }
+      if (unsubscribe) unsubscribe();
     };
   }, [user?.uid, nombreInicialFallback]);
 
@@ -236,7 +230,7 @@ export default function HomeMototaxi() {
       const currentUid = conductorIdRef.current;
       const currentFormData = formDataRef.current;
       if (currentUid) {
-        currentSocket.emit('conductor:offline', { 
+        currentSocket.emit('conductor:offline', {
           uid: currentUid,
           nombre: currentFormData.nombre,
           placa: currentFormData.placa
@@ -247,25 +241,18 @@ export default function HomeMototaxi() {
     }
   }, [isConnected]);
 
-  // 🛡️ HANDLER DE LOGOUT DEFENSIVO PARA ERRORES 401 / SESIÓN EXTINTA
   const ejecutarLogoutDefensivo = useCallback(async () => {
     logger.warn("🚨 [CIMCO-AUTH-DEFENSE] Capturado estado 401 / Token expirado. Ejecutando protocolo de logout defensivo.");
-    
-    // 1. Apagar receptores GPS
+
     if (geoWatchRef.current !== null) {
       navigator.geolocation.clearWatch(geoWatchRef.current);
       geoWatchRef.current = null;
-      logger.log("🛰️ [CIMCO-TELEMETRIA] Receptor GPS desinstalado de forma defensiva.");
     }
 
-    // 2. Desconectar canal WebSocket
     desconectarEcosistema();
-
-    // 3. Limpiar almacenamiento local por completo
     localStorage.clear();
     sessionStorage.clear();
 
-    // 4. Invocación de logout context y redirección a autenticación
     try {
       if (typeof logout === 'function') {
         await logout();
@@ -277,7 +264,7 @@ export default function HomeMototaxi() {
     }
   }, [desconectarEcosistema, logout]);
 
-  // Estabilización de Telemetría GPS con Limpieza Estricta de Hooks
+  // Telemetría GPS con Cleanup Estricto
   useEffect(() => {
     let watchId = null;
 
@@ -286,6 +273,11 @@ export default function HomeMototaxi() {
         navigator.geolocation.clearWatch(geoWatchRef.current);
         geoWatchRef.current = null;
       }
+      return;
+    }
+
+    if (!('geolocation' in navigator)) {
+      setErrorInterno("⚠️ Este dispositivo no soporta geolocalización GPS.");
       return;
     }
 
@@ -303,7 +295,7 @@ export default function HomeMototaxi() {
         const activeSocket = socketRef.current;
         const currentUid = conductorIdRef.current || user?.uid;
 
-        if (activeSocket && currentUid) {
+        if (activeSocket && activeSocket.connected && currentUid) {
           const coordsArray = [pos.coords.longitude, pos.coords.latitude];
           activeSocket.emit('actualizar_ubicacion', { uid: currentUid, coords: coordsArray });
 
@@ -319,7 +311,6 @@ export default function HomeMototaxi() {
             lat: newCoords.lat,
             lng: newCoords.lng
           });
-          logger.log(`🎯 [RADAR-BURST] Coordenadas emitidas al ecosistema unificado: [${newCoords.lng}, ${newCoords.lat}]`);
         }
       },
       (err) => logger.error("🚨 Error GPS:", err),
@@ -329,10 +320,7 @@ export default function HomeMototaxi() {
     geoWatchRef.current = watchId;
 
     return () => {
-      logger.log('🛰️ [CIMCO-TELEMETRIA] Receptor GPS apagado de forma segura.');
-      if (watchId !== null) {
-        navigator.geolocation.clearWatch(watchId);
-      }
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
       if (geoWatchRef.current !== null) {
         navigator.geolocation.clearWatch(geoWatchRef.current);
         geoWatchRef.current = null;
@@ -341,8 +329,29 @@ export default function HomeMototaxi() {
   }, [isOnline, user?.uid]);
 
   // ==================================================================
-  // 3. GOBERNANZA DEL CANAL WEBSOCKET CENTRALIZADO (LIMPIEZA ATÓMICA Y DEFENSE 401)
+  // 3. GOBERNANZA DEL CANAL WEBSOCKET CENTRALIZADO
   // ==================================================================
+  useEffect(() => {
+    if (!socket || !conductorId) return;
+
+    // Actualización reactiva de saldo desde el backend (cuando el Admin recarga o se cobra comisión)
+    const handleSaldoActualizado = (payload) => {
+      const nuevo = payload?.nuevoSaldo ?? payload?.saldo;
+      if (nuevo !== undefined && !isNaN(Number(nuevo))) {
+        setSaldoEnVivo(Math.max(0, Math.round(Number(nuevo))));
+        setErrorInterno(null);
+      }
+    };
+
+    socket.on('saldo_actualizado', handleSaldoActualizado);
+    socket.on('saldo_actualizado_cliente', handleSaldoActualizado);
+
+    return () => {
+      socket.off('saldo_actualizado', handleSaldoActualizado);
+      socket.off('saldo_actualizado_cliente', handleSaldoActualizado);
+    };
+  }, [socket, conductorId]);
+
   useEffect(() => {
     if (isOnline) {
       if (!conductorId) {
@@ -353,7 +362,6 @@ export default function HomeMototaxi() {
 
       if (!puedeOperar) {
         setErrorInterno("⚠️ Saldo insuficiente (< $2.000 COP). Realiza una recarga con el Administrador para operar.");
-        alert("⚠️ FONDO INSUFICIENTE: Su cuenta TAXIA CIMCO requiere un saldo mínimo de $2.000 COP para activarse en red.");
         setIsOnline(false);
         return;
       }
@@ -363,10 +371,7 @@ export default function HomeMototaxi() {
         return;
       }
 
-      logger.log(`📡 [CIMCO-SOCKET] Suscribiendo a instancia global centralizada.`);
-
       const registrarYUnirSalas = () => {
-        // 1. Notificar estado online e identidad
         socket.emit('conductor:online', {
           uid: conductorId,
           nombre: formDataRef.current.nombre,
@@ -374,16 +379,15 @@ export default function HomeMototaxi() {
           tipoServicio: formDataRef.current.modalidad || 'Mototaxi'
         });
 
-        // 2. Registrar conductor y unirse a salas clave de despacho
-        socket.emit('registrar_conductor', { 
-          conductorId, 
+        socket.emit('registrar_conductor', {
+          conductorId,
           tipoServicio: formDataRef.current.modalidad || 'Mototaxi',
           email: user?.email || localStorage.getItem('conductorEmail') || ''
         });
 
-        // Unir explícitamente a la sala del tipo de vehículo
         socket.emit('join_room', 'sala_conductores');
         socket.emit('join_room', 'mototaxi');
+        socket.emit('join_room', `conductor_${conductorId}`);
         socket.emit('unir_sala', { sala: 'mototaxi' });
       };
 
@@ -391,10 +395,8 @@ export default function HomeMototaxi() {
         registrarYUnirSalas();
       }
 
-      // Re-registrar si el socket se reconecta
       socket.on('connect', registrarYUnirSalas);
 
-      // 🛡️ Listener de Excepciones / Rechazos de Autenticación 401 en WebSocket
       const handleSocketAuthError = (err) => {
         const status = err?.status || err?.statusCode || err?.data?.status;
         const msg = String(err?.message || err?.error || err || '').toLowerCase();
@@ -406,21 +408,16 @@ export default function HomeMototaxi() {
         }
       };
 
-      // Handler unificado de recepción de servicios con desfragmentación de payloads y VALIDACIÓN LOCAL JWT
       const handleNuevaSolicitud = (data) => {
-        logger.log("🔥 [CIMCO-RADAR] ¡Alerta de viaje entrante capturada!", data);
         if (!data) return;
 
-        // 🛡️ VALIDACIÓN LOCAL DE VIGENCIA JWT ANTES DE RENDERIZAR
         const activeToken = localStorage.getItem('token') || localStorage.getItem('cimco_token') || user?.token;
         if (isTokenExpired(activeToken)) {
-          logger.warn("⚠️ [CIMCO-AUTH-GUARD] JWT expirado detectado al recibir nuevo_viaje_disponible. Ejecutando logout defensivo.");
-          alert("🔒 Sesión Expirada: Su token de seguridad ha caducado. Inicie sesión nuevamente para recibir solicitudes.");
+          logger.warn("⚠️ [CIMCO-AUTH-GUARD] JWT expirado detectado al recibir solicitud.");
           ejecutarLogoutDefensivo();
           return;
         }
 
-        // 1. Desempaquetar payload si data viene envuelto en Array o dentro de un objeto anidado
         let viaje = Array.isArray(data) ? data[0] : data;
         if (viaje && typeof viaje === 'object' && viaje.viaje) {
           viaje = viaje.viaje;
@@ -428,18 +425,13 @@ export default function HomeMototaxi() {
 
         if (!viaje) return;
 
-        // 2. Asignar estado de solicitud si el conductor no tiene servicios activos ni solicitudes pendientes
         if (!servicioActivoRef.current && !solicitudViajeRef.current) {
           setSolicitudViaje(viaje);
-        } else {
-          logger.warn("⚠️ [CIMCO-RADAR] Solicitud recibida ignorada por existir un servicio activo o una alerta en curso.");
         }
       };
 
-      // Handler para remover dinámicamente ofertas expiradas o tomadas por otro conductor
       const handleViajeRemovido = (payload) => {
         const viajeIdRemover = payload?.viajeId || payload?._id || payload?.id;
-        logger.log(`🗑️ [CIMCO-RADAR] Removiendo solicitud del radar local: ${viajeIdRemover}`);
         if (!viajeIdRemover) return;
 
         setOfertasDisponibles((prev) => prev.filter((v) => v.id !== viajeIdRemover && v._id !== viajeIdRemover && v.viajeId !== viajeIdRemover));
@@ -450,7 +442,6 @@ export default function HomeMototaxi() {
         });
       };
 
-      // 🚨 Escuchar todos los posibles nombres de eventos emitidos por el servidor de despacho y errores
       socket.on('connect_error', handleSocketAuthError);
       socket.on('error', handleSocketAuthError);
       socket.on('exception', handleSocketAuthError);
@@ -461,12 +452,6 @@ export default function HomeMototaxi() {
       socket.on('nuevo_servicio_mototaxi', handleNuevaSolicitud);
       socket.on('nuevo_viaje_disponible', handleNuevaSolicitud);
       socket.on('viaje_removido_radar', handleViajeRemovido);
-
-      // 🛠️ Traza completa para depuración en vivo
-      const handleAnyEvent = (eventName, ...args) => {
-        logger.log(`📥 [SOCKET-INCOMING-DEBUG] Evento recibido: "${eventName}"`, args);
-      };
-      socket.onAny(handleAnyEvent);
 
       return () => {
         if (socket) {
@@ -481,22 +466,20 @@ export default function HomeMototaxi() {
           socket.off('nuevo_servicio_mototaxi', handleNuevaSolicitud);
           socket.off('nuevo_viaje_disponible', handleNuevaSolicitud);
           socket.off('viaje_removido_radar', handleViajeRemovido);
-          socket.offAny(handleAnyEvent);
         }
       };
     }
   }, [
-    isOnline, 
-    conductorId, 
-    puedeOperar, 
-    socket, 
-    isConnected, 
+    isOnline,
+    conductorId,
+    puedeOperar,
+    socket,
+    isConnected,
     user?.email,
     user?.token,
     ejecutarLogoutDefensivo
   ]);
 
-  // Limpieza defensiva al desmontar de forma definitiva la vista
   useEffect(() => {
     return () => {
       if (geoWatchRef.current !== null) {
@@ -507,9 +490,12 @@ export default function HomeMototaxi() {
     };
   }, [desconectarEcosistema]);
 
-  // Alternar Estado Conectado / Desconectado
   const handleToggleState = () => {
     setErrorInterno(null);
+    if (!isOnline && !isNetworkOnline) {
+      setErrorInterno("⚠️ Sin conexión a internet. Verifica tus datos móviles antes de activar el radar.");
+      return;
+    }
     if (!isOnline && !puedeOperar) {
       setErrorInterno("⚠️ Saldo insuficiente (< $2.000 COP). Realiza una recarga con el Administrador para operar.");
       alert("⚠️ FONDO INSUFICIENTE: Su cuenta TAXIA CIMCO requiere un saldo mínimo de $2.000 COP para activarse en red.");
@@ -532,9 +518,14 @@ export default function HomeMototaxi() {
     }
   };
 
-  const handleAceptarCarrera = (carrera) => {
+  const handleAceptarCarrera = async (carrera) => {
     setErrorInterno(null);
-    if (!carrera) return;
+    if (!carrera || loading || acceptLockRef.current) return;
+
+    if (!isNetworkOnline) {
+      setErrorInterno("⚠️ Sin conexión a internet. No se puede aceptar el servicio en este momento.");
+      return;
+    }
 
     if (!puedeOperar) {
       setErrorInterno("⚠️ Saldo insuficiente (< $2.000 COP). Realiza una recarga con el Administrador para operar.");
@@ -543,24 +534,19 @@ export default function HomeMototaxi() {
     }
 
     const valorCarrera = Number(carrera.valor || carrera.precio || 0);
-    const comisionRequerida = valorCarrera * 0.10;
+    const comisionRequerida = calcularComisionServicio(valorCarrera);
     if (saldoEfectivo < comisionRequerida) {
-      setErrorInterno("⚠️ Saldo insuficiente para cubrir la comisión (10%) de este servicio.");
-      alert("⚠️ Saldo insuficiente para cubrir la comisión (10%) de este servicio.");
+      setErrorInterno(`⚠️ Saldo insuficiente ($${saldoEfectivo.toLocaleString('es-CO')} COP) para cubrir la comisión ($${comisionRequerida.toLocaleString('es-CO')} COP).`);
+      alert("⚠️ Saldo insuficiente para cubrir la comisión de este servicio.");
       return;
     }
 
     const carreraIdTarget = carrera.id || carrera.viajeId || carrera._id;
-
-    if (socket && (socket.connected || isConnected)) {
-      socket.emit('aceptar_carrera', { carreraId: carreraIdTarget, conductorId: user?.uid || conductorId });
-    }
-
-    aceptarViaje(carreraIdTarget);
+    await aceptarViaje(carreraIdTarget);
   };
 
   // ==================================================================
-  // 4. PATRÓN HÍBRIDO RESILIENTE PARA HISTORIALES URBANOS (CON CATCH 401)
+  // 4. HISTORIAL URBANO RESILIENTE (REST + FALLBACK FIRESTORE)
   // ==================================================================
   const fetchHistorial = useCallback(async () => {
     const conductorIdTarget = user?.uid || user?.id || user?._id || conductorId;
@@ -581,8 +567,7 @@ export default function HomeMototaxi() {
       }
     } catch (err) {
       if (err?.response && err.response.status === 401) {
-        logger.error("🚨 [CIMCO-REST-401] Token inválido o expirado al consultar historial. Ejecutando logout defensivo.");
-        alert("⚠️ Tu cuenta requiere reautenticación o el usuario no existe en el servidor. Inicia sesión nuevamente.");
+        logger.error("🚨 [CIMCO-REST-401] Token inválido o expirado al consultar historial.");
         await ejecutarLogoutDefensivo();
         return;
       }
@@ -621,7 +606,7 @@ export default function HomeMototaxi() {
   }, [activeTab, fetchHistorial]);
 
   // ==================================================================
-  // 5. ESCUCHA ATÓMICA DE OFERTAS EN RADAR FIRESTORE (CON CLEANUP)
+  // 5. ESCUCHA ATÓMICA DE OFERTAS EN RADAR FIRESTORE
   // ==================================================================
   useEffect(() => {
     let unsubscribe = null;
@@ -651,14 +636,12 @@ export default function HomeMototaxi() {
     });
 
     return () => {
-      if (unsubscribe) {
-        unsubscribe();
-      }
+      if (unsubscribe) unsubscribe();
     };
   }, [user?.uid, isOnline]);
 
   // ==================================================================
-  // 6. MONITOR DE VIAJE ACTIVO EN HILO DEL CONDUCTOR (FIRESTORE)
+  // 6. MONITOR DE VIAJE ACTIVO EN HILO DEL CONDUCTOR (SIN RE-SUSCRIPCIONES)
   // ==================================================================
   useEffect(() => {
     let unsubscribe = null;
@@ -675,12 +658,13 @@ export default function HomeMototaxi() {
       if (!snapshot.empty) {
         const docActivo = snapshot.docs[0];
         setServicioActivo({ id: docActivo.id, ...docActivo.data() });
-        setSolicitudViaje(null); 
+        setSolicitudViaje(null);
       } else {
-        if (servicioActivo && (servicioActivo.estado === 'EN_VIAJE' || servicioActivo.estado === 'FINALIZADO')) {
+        const previo = servicioActivoRef.current;
+        if (previo && (previo.estado === 'EN_VIAJE' || previo.estado === 'FINALIZADO')) {
           setDatosParaCalificar({
-            id: servicioActivo.id,
-            clienteNombre: servicioActivo.clienteNombre || 'Pasajero CIMCO'
+            id: previo.id,
+            clienteNombre: previo.clienteNombre || 'Pasajero CIMCO'
           });
           setMostrarModalCalificacion(true);
         }
@@ -689,58 +673,56 @@ export default function HomeMototaxi() {
     });
 
     return () => {
-      if (unsubscribe) {
-        unsubscribe();
-      }
+      if (unsubscribe) unsubscribe();
     };
-  }, [user?.uid, servicioActivo]);
+  }, [user?.uid]);
 
   // ==================================================================
-  // 7. ACCIONES DE GESTIÓN DE DESPACHOS
+  // 7. ACCIONES DE GESTIÓN DE DESPACHOS (IDEMPOTENTE Y ATÓMICO)
   // ==================================================================
   const aceptarViaje = async (viajeIdParam) => {
-    // Resolver ID de viaje priorizando parámetro directo o estado de solicitud activa
     const viajeIdTarget = viajeIdParam || solicitudViaje?.viajeId || solicitudViaje?.id || solicitudViaje?._id || solicitudViaje?.idViaje;
     if (!viajeIdTarget && !solicitudViaje) return;
+    if (acceptLockRef.current) return;
 
     if (!puedeOperar) {
       setErrorInterno("⚠️ Saldo insuficiente (< $2.000 COP). Realiza una recarga con el Administrador para operar.");
-      alert("⚠️ FONDO INSUFICIENTE: Su cuenta TAXIA CIMCO requiere un saldo mínimo de $2.000 COP para procesar despachos.");
       setSolicitudViaje(null);
       return;
     }
 
-    // 🛡️ VALIDACIÓN PREVIA DEL JWT EN LA ACCIÓN "ACEPTAR VIAJE"
     const currentToken = localStorage.getItem('token') || localStorage.getItem('cimco_token') || user?.token;
     if (isTokenExpired(currentToken)) {
-      logger.warn("⚠️ [CIMCO-AUTH-GUARD] Intento de aceptación con JWT expirado. Ejecutando logout defensivo.");
-      alert("⚠️ Tu cuenta requiere reautenticación o el usuario no existe en el servidor. Inicia sesión nuevamente.");
+      logger.warn("⚠️ [CIMCO-AUTH-GUARD] Intento de aceptación con JWT expirado.");
       setSolicitudViaje(null);
       await ejecutarLogoutDefensivo();
       return;
     }
-    
+
+    acceptLockRef.current = true;
     setLoading(true);
     const idCorrecto = viajeIdTarget;
     const idConductorActual = user?.uid || user?.id || user?._id || conductorId || localStorage.getItem('conductorId');
+    const idempotencyKey = generarIdempotencyKey();
 
     try {
       logger.log(`⚡ [ACID-DESPACHO] Reclamando viaje ID: ${idCorrecto} para Conductor: ${idConductorActual}`);
 
-      const headers = {};
-      if (currentToken) {
-        headers['Authorization'] = `Bearer ${currentToken}`;
-      }
-      if (idConductorActual) {
-        headers['x-conductor-id'] = idConductorActual;
-      }
+      const headers = {
+        'X-Idempotency-Key': idempotencyKey
+      };
+      if (currentToken) headers['Authorization'] = `Bearer ${currentToken}`;
+      if (idConductorActual) headers['x-conductor-id'] = idConductorActual;
 
-      const respuesta = await api.post('/viajes/aceptar', { 
+      const respuesta = await api.post('/viajes/aceptar', {
         viajeId: idCorrecto,
         conductorId: idConductorActual
-      }, { headers });
+      }, { headers, timeout: 12000 });
 
       if (respuesta?.data?.success) {
+        if (socket && (socket.connected || isConnected)) {
+          socket.emit('aceptar_carrera', { carreraId: idCorrecto, conductorId: idConductorActual });
+        }
         setServicioActivo(respuesta.data.viaje || { id: idCorrecto, ...solicitudViaje, estado: 'ACEPTADO' });
         setSolicitudViaje(null);
         logger.log("✅ [ACID-DESPACHO] Viaje adjudicado y sincronizado con éxito.");
@@ -748,9 +730,8 @@ export default function HomeMototaxi() {
     } catch (error) {
       logger.error("Error al aceptar viaje:", error);
 
-      // 🛡️ Captura explícita de error 401 por nodo de identidad extinto / sesión inválida
       if (error.response && error.response.status === 401) {
-        alert("⚠️ Tu cuenta requiere reautenticación o el usuario no existe en el servidor. Inicia sesión nuevamente.");
+        alert("⚠️ Tu cuenta requiere reautenticación. Inicia sesión nuevamente.");
         await ejecutarLogoutDefensivo();
         return;
       }
@@ -758,38 +739,35 @@ export default function HomeMototaxi() {
       if (error?.response && error.response.status === 409) {
         const msgConflicto = error.response.data?.error || error.response.data?.message || 'La solicitud caducó o fue tomada por otro operador.';
         alert(msgConflicto);
-        // Limpiar la tarjeta localmente para mantener la UI sincronizada
         setOfertasDisponibles((prev) => prev.filter((v) => v.id !== idCorrecto && v._id !== idCorrecto && v.viajeId !== idCorrecto));
         setSolicitudViaje(null);
       } else {
         const msgError = error?.response?.data?.message || error?.response?.data?.error || "Error de conexión al procesar la solicitud.";
-        logger.error("🚨 [DESPACHO-ERR] Error al reclamar solicitud:", msgError);
         alert(msgError);
         setSolicitudViaje(null);
       }
     } finally {
       setLoading(false);
+      acceptLockRef.current = false;
     }
   };
 
   const capturarOferta = async (viajeId) => {
+    if (loading || acceptLockRef.current) return;
+
     const ofertaObj = ofertasDisponibles.find((v) => v.id === viajeId || v._id === viajeId);
     if (ofertaObj) {
-      handleAceptarCarrera(ofertaObj);
+      await handleAceptarCarrera(ofertaObj);
       return;
     }
 
     if (!puedeOperar) {
       setErrorInterno("⚠️ Saldo insuficiente (< $2.000 COP). Realiza una recarga con el Administrador para operar.");
-      alert("⚠️ FONDO INSUFICIENTE: Su cuenta TAXIA CIMCO requiere un saldo mínimo de $2.000 COP para procesar despachos.");
       return;
     }
 
-    // 🛡️ VALIDACIÓN PREVIA DEL JWT AL CAPTURAR DESDE EL RADAR
     const currentToken = localStorage.getItem('token') || localStorage.getItem('cimco_token') || user?.token;
     if (isTokenExpired(currentToken)) {
-      logger.warn("⚠️ [CIMCO-AUTH-GUARD] Intento de captura con JWT expirado. Abortando transacción.");
-      alert("🔒 Sesión Expirada: Su token de acceso ha caducado. Por favor reautentíquese.");
       await ejecutarLogoutDefensivo();
       return;
     }
@@ -807,9 +785,9 @@ export default function HomeMototaxi() {
         }
 
         const valorCarrera = Number(datosViaje.valor || datosViaje.precio || 0);
-        const comisionRequerida = valorCarrera * 0.10;
+        const comisionRequerida = calcularComisionServicio(valorCarrera);
         if (saldoEfectivo < comisionRequerida) {
-          throw new Error("⚠️ Saldo insuficiente para cubrir la comisión (10%) de este servicio.");
+          throw new Error("⚠️ Saldo insuficiente para cubrir la comisión de este servicio.");
         }
 
         transaction.update(viajeRef, {
@@ -830,15 +808,20 @@ export default function HomeMototaxi() {
 
   const transicionarEstadoViaje = async (nuevoEstado) => {
     if (!servicioActivo?.id) return;
+    if (!isNetworkOnline) {
+      setErrorInterno("⚠️ Sin conexión a internet. Reconecta para actualizar el estado del viaje.");
+      return;
+    }
     try {
       const pathViajes = FIRESTORE_PATHS?.viajes || 'viajes';
       const viajeRef = doc(db, pathViajes, servicioActivo.id);
-      await updateDoc(viajeRef, { 
+      await updateDoc(viajeRef, {
         estado: nuevoEstado,
         [`fecha_${nuevoEstado.toLowerCase()}`]: serverTimestamp()
       });
     } catch (err) {
       logger.error("🚨 [CIMCO-STATE-FAIL] Error al mutar estado:", err);
+      setErrorInterno("⚠️ Error al actualizar estado del servicio. Reintenta en unos segundos.");
     }
   };
 
@@ -856,7 +839,6 @@ export default function HomeMototaxi() {
   const currentDriverName = formData.nombre || nombreConductor || 'CONDUCTOR';
   const currentPlate = formData.placa || 'SIN PLACA';
 
-  // Renderizado condicional unificado para la vista global de AjustesPerfil preservando el estado de Socket.io
   if (modoEdicionAjustes) {
     return (
       <AjustesPerfil
@@ -886,7 +868,7 @@ export default function HomeMototaxi() {
   return (
     <div className="min-h-screen bg-[#0d0e12] text-slate-100 flex flex-col justify-between font-sans relative overflow-x-hidden selection:bg-sky-500 selection:text-white">
 
-      {/* 📡 RENDERIZADO CONDICIONAL DE ALERTA DE COBERTURA DE RED / ESTADO OFFLINE EN UI */}
+      {/* 📡 ALERTA DE COBERTURA DE RED */}
       {!isNetworkOnline && (
         <div className="bg-red-500/90 text-white text-xs text-center py-1 font-bold flex items-center justify-center gap-2 animate-pulse sticky top-0 z-50 shadow-md">
           <WifiOff className="w-3.5 h-3.5" />
@@ -894,7 +876,7 @@ export default function HomeMototaxi() {
         </div>
       )}
 
-      {/* ⚠️ NOTIFICACIÓN LOCAL DE ERROR INTERNO (SALDO INSUFICIENTE / COMISIÓN) */}
+      {/* ⚠️ NOTIFICACIÓN DE SALDO / CONECTIVIDAD */}
       {errorInterno && (
         <div className="bg-amber-500/90 text-slate-950 text-xs text-center py-1.5 px-4 font-bold flex items-center justify-center gap-2 sticky top-0 z-50 shadow-md">
           <span>{errorInterno}</span>
@@ -903,7 +885,7 @@ export default function HomeMototaxi() {
 
       {/* ════════════════ HEADER SUPERIOR TAQUÍMETRO Y NAVEGACIÓN ════════════════ */}
       <header className="sticky top-0 z-40 bg-[#121214]/80 backdrop-blur-md border-b border-white/5 px-4 py-3 flex items-center justify-between shadow-xl">
-        
+
         {/* ID Conductor & Vehículo */}
         <div className="flex items-center gap-3">
           <button
@@ -933,9 +915,6 @@ export default function HomeMototaxi() {
         {/* Acciones de Estado (ONLINE / OFFLINE) y Billetera */}
         <div className="flex items-center gap-2 sm:gap-3">
 
-          {/* BOTÓN CONMUTADOR CON PSICOLOGÍA DEL COLOR */}
-          {/* OFFLINE: Ámbar / Naranja (Alerta, Espera, Standby) */}
-          {/* ONLINE: Azul Suave / Sky Blue (Confianza, Serenidad, Operativo) */}
           <button
             onClick={handleToggleState}
             disabled={!puedeOperar && !isOnline}
@@ -966,8 +945,10 @@ export default function HomeMototaxi() {
           </button>
 
           {/* Saldo de Billetera */}
-          <div className="bg-[#181920] border border-white/10 px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-mono text-emerald-400 font-bold shadow-sm">
-            <Wallet className="w-3.5 h-3.5 text-emerald-400" />
+          <div className={`bg-[#181920] border px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-mono font-bold shadow-sm ${
+            saldoEfectivo < UMBRAL_MINIMO_COP ? 'border-amber-500/40 text-amber-400' : 'border-white/10 text-emerald-400'
+          }`}>
+            <Wallet className="w-3.5 h-3.5" />
             <span>${saldoEfectivo.toLocaleString('es-CO')}</span>
           </div>
 
@@ -986,7 +967,7 @@ export default function HomeMototaxi() {
       <main className="flex-1 flex flex-col items-center justify-center p-4 relative z-10 my-auto">
         {activeTab === 'radar' && (
           <div className="w-full max-w-lg mx-auto flex flex-col items-center">
-            
+
             {/* Tarjeta de Servicio Activo */}
             {servicioActivo ? (
               <div className="w-full bg-[#121214]/90 backdrop-blur-md border border-emerald-500/40 rounded-2xl p-6 shadow-2xl relative overflow-hidden mb-6">
@@ -1018,7 +999,7 @@ export default function HomeMototaxi() {
                     ${Number(servicioActivo.valor || 0).toLocaleString('es-CO')} COP
                   </p>
                 </div>
-                
+
                 <div className="grid grid-cols-2 gap-3">
                   {servicioActivo.estado === 'ACEPTADO' && (
                     <button
@@ -1047,7 +1028,6 @@ export default function HomeMototaxi() {
                 </div>
               </div>
             ) : solicitudViaje ? (
-              /* Alerta de Solicitud de Viaje Entrante por Socket */
               <div className="w-full bg-[#121214]/95 backdrop-blur-md border border-amber-500/50 rounded-2xl p-6 shadow-2xl relative overflow-hidden animate-pulse mb-6">
                 <div className="flex justify-between items-center mb-4">
                   <span className="text-xs font-black text-amber-400 uppercase tracking-widest flex items-center gap-2">
@@ -1067,14 +1047,15 @@ export default function HomeMototaxi() {
                 <div className="grid grid-cols-2 gap-3">
                   <button
                     onClick={rechazarViaje}
-                    className="py-2.5 rounded-xl bg-red-500/20 text-red-300 border border-red-500/30 font-bold text-xs hover:bg-red-500/30 transition-all"
+                    disabled={loading}
+                    className="py-2.5 rounded-xl bg-red-500/20 text-red-300 border border-red-500/30 font-bold text-xs hover:bg-red-500/30 transition-all disabled:opacity-50"
                   >
                     IGNORAR
                   </button>
                   <button
                     onClick={() => handleAceptarCarrera(solicitudViaje)}
                     disabled={loading}
-                    className="py-2.5 rounded-xl bg-emerald-500 text-white font-bold text-xs hover:bg-emerald-400 transition-all shadow-lg shadow-emerald-500/20"
+                    className="py-2.5 rounded-xl bg-emerald-500 text-white font-bold text-xs hover:bg-emerald-400 transition-all shadow-lg shadow-emerald-500/20 disabled:opacity-50"
                   >
                     {loading ? 'TOMANDO...' : 'ACEPTAR VIAJE'}
                   </button>
@@ -1083,10 +1064,9 @@ export default function HomeMototaxi() {
             ) : null}
 
             {!isOnline ? (
-              /* ESTADO OFFLINE - Tono Ámbar Cálido / Seguridad en Pausa */
               <div className="w-full bg-[#121214]/80 backdrop-blur-md border border-amber-500/20 rounded-2xl p-6 sm:p-8 text-center shadow-2xl relative overflow-hidden transition-all">
                 <div className="absolute -top-12 -right-12 w-32 h-32 bg-amber-500/10 rounded-full blur-2xl pointer-events-none"></div>
-                
+
                 <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shadow-[0_0_25px_rgba(245,158,11,0.15)]">
                   <WifiOff className="w-8 h-8" />
                 </div>
@@ -1108,21 +1088,18 @@ export default function HomeMototaxi() {
                       : 'bg-slate-800 text-slate-500 border border-slate-700/50 cursor-not-allowed'
                   }`}
                 >
-                  ACTIVAR RADAR Y RECIBIR VIAJES
+                  {puedeOperar ? 'ACTIVAR RADAR Y RECIBIR VIAJES' : 'SALDO INSUFICIENTE (MÍN. $2.000)'}
                 </button>
               </div>
             ) : (
-              /* ESTADO ONLINE - Tono Azul Suave / Conexión Activa y Ágil */
               <div className="w-full bg-[#121214]/80 backdrop-blur-md border border-sky-500/30 rounded-2xl p-6 sm:p-8 text-center shadow-2xl relative overflow-hidden transition-all">
                 <div className="absolute -top-16 -left-16 w-40 h-40 bg-sky-500/10 rounded-full blur-3xl pointer-events-none"></div>
 
-                {/* Banner Telemetría GPS */}
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-500/10 border border-sky-500/20 text-[11px] font-mono text-sky-300 mb-6">
                   <Navigation className="w-3.5 h-3.5 animate-spin text-sky-400" />
                   <span>GPS: {coords.lat.toFixed(5)}, {coords.lng.toFixed(5)}</span>
                 </div>
 
-                {/* Animación de Radar Pulsante */}
                 <div className="relative w-28 h-28 mx-auto mb-6 flex items-center justify-center">
                   <div className="absolute inset-0 rounded-full border border-sky-500/20 animate-ping"></div>
                   <div className="absolute inset-2 rounded-full border border-sky-400/30 animate-pulse"></div>
@@ -1139,7 +1116,6 @@ export default function HomeMototaxi() {
                   Túnel dúplex activo. El centro de despacho asignará las solicitudes más cercanas a su ubicación.
                 </p>
 
-                {/* Lista de Ofertas en Radar Firestore */}
                 {ofertasDisponibles.length > 0 && (
                   <div className="mt-4 text-left border-t border-white/10 pt-4">
                     <p className="text-[11px] font-bold text-amber-400 uppercase tracking-wider mb-2">
@@ -1154,9 +1130,10 @@ export default function HomeMototaxi() {
                           </div>
                           <button
                             onClick={() => capturarOferta(of.id)}
-                            className="px-3 py-1.5 bg-sky-500 hover:bg-sky-400 text-white rounded-lg text-xs font-bold transition-all"
+                            disabled={loading}
+                            className="px-3 py-1.5 bg-sky-500 hover:bg-sky-400 text-white rounded-lg text-xs font-bold transition-all disabled:opacity-50"
                           >
-                            CAPTURAR
+                            {loading ? '...' : 'CAPTURAR'}
                           </button>
                         </div>
                       ))}

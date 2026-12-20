@@ -1,22 +1,39 @@
-// Versión Arquitectura: V3.0 - Eliminación de break, actualización en cascada en usuarios y emisión broadcast multidominio Socket.io
+// Versión Arquitectura: V4.0 - Persistencia ACID de X-Idempotency-Key, Sincronización Unificada concepto/motivo y Cascada Robusta
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\billetera\wallet.controller.js
- * Misión: Controlador integral de billetera bajo sintaxis ES Modules nativa. Provee consulta concurrente de saldos con proyección optimizada,
- *         mutaciones con transacciones atómicas ACID (session.withTransaction) para prevenir condiciones de carrera (race conditions),
- *         actualización en cascada sobre la colección usuarios, revaluación automática de estado operativo (umbral $2.000 COP),
- *         auditoría doble (MongoDB y Firestore) con persistencia de pasajeroId, consulta de historial de movimientos por usuario
- *         y emisión de eventos Socket.io a todas las salas del usuario (saldo_actualizado, saldo_actualizado_cliente, actualizar_saldo_pasajero, saldo_actualizado_admin).
+ * Ubicación: backend/src/modules/billetera/wallet.controller.js
+ * Misión: Controlador integral de billetera bajo sintaxis ES Modules nativa con transacciones atómicas ACID
+ *         (session.withTransaction), deduplicación estricta por X-Idempotency-Key en MongoDB,
+ *         actualización en cascada entre colecciones, revaluación automática de estado operativo (umbral $2.000 COP),
+ *         auditoría doble (MongoDB + Firestore) y emisión Socket.io en tiempo real.
  */
 
 import mongoose from 'mongoose';
 import { getFirestore } from 'firebase-admin/firestore';
 
+let indiceIdempotenciaAsegurado = false;
+
+/**
+ * Garantiza índice único disperso sobre idempotencyKey en historialsaldos para bloquear duplicados a nivel de motor DB.
+ */
+const asegurarIndiceIdempotencia = async (db) => {
+    if (indiceIdempotenciaAsegurado || !db) return;
+    try {
+        await db.collection('historialsaldos').createIndex(
+            { idempotencyKey: 1 },
+            { unique: true, sparse: true, background: true }
+        );
+        indiceIdempotenciaAsegurado = true;
+    } catch (err) {
+        console.warn('⚠️ [WALLET-INDEX-WARNING] No se pudo verificar índice idempotencyKey:', err?.message);
+    }
+};
+
 /**
  * Helper interno para revaluar el estado operativo de conductores/despachadores según el umbral de $2.000 COP
  */
 const calcularEstadoOperativo = (coleccionOrigen, rolUsuario, saldoNuevo, estadoActual) => {
-    const esConductorODespachador = 
-        ['conductores', 'despachadores'].includes(coleccionOrigen) || 
+    const esConductorODespachador =
+        ['conductores', 'despachadores'].includes(coleccionOrigen) ||
         ['conductor', 'despachador', 'mototaxi', 'motoparrillero', 'motocarga'].includes((rolUsuario || '').toLowerCase());
 
     if (esConductorODespachador) {
@@ -54,25 +71,39 @@ const emitirSaldoSocket = (io, uid, payloadCliente, payloadAdmin = null) => {
 };
 
 /**
- * Obtiene el saldo actual del usuario autenticado o especificado de forma ultrarrápida mediante Promise.all y proyección de campos reducida.
+ * Construye filtro seguro para sincronizar la colección maestra 'usuarios' sin perder referencias entre uid, _id y email.
+ */
+const construirFiltroCascadaUsuarios = (doc) => {
+    const condiciones = [];
+    if (doc.uid) condiciones.push({ uid: doc.uid });
+    if (doc._id) {
+        condiciones.push({ _id: doc._id });
+        condiciones.push({ uid: doc._id.toString() });
+    }
+    if (doc.email && typeof doc.email === 'string' && doc.email.includes('@')) {
+        condiciones.push({ email: doc.email.trim().toLowerCase() });
+    }
+    return condiciones.length > 0 ? { $or: condiciones } : { uid: '__none__' };
+};
+
+/**
+ * Obtiene el saldo actual del usuario autenticado o especificado mediante Promise.all y proyección reducida.
  */
 export const obtenerSaldo = async (req, res) => {
     try {
         const targetUserId = req.body?.targetUserId || req.body?.usuarioId || req.body?.id || req.query?.targetUserId || req.query?.usuarioId || req.query?.id || req.params?.id || req.user?.id || req.user?.uid;
 
         if (!targetUserId) {
-            return res.status(400).json({ success: false, message: "ID de usuario objetivo no proporcionado (targetUserId)" });
+            return res.status(400).json({ success: false, message: 'ID de usuario objetivo no proporcionado (targetUserId)' });
         }
 
         const db = mongoose.connection.db;
         if (!db) {
-            return res.status(503).json({ success: false, message: "Base de datos no inicializada" });
+            return res.status(503).json({ success: false, message: 'Base de datos no inicializada' });
         }
 
-        // Proyección optimizada para transferir únicamente los campos requeridos de saldo
         const projection = { projection: { saldo: 1, 'billetera.saldo': 1, uid: 1 } };
 
-        // Paralelización de consultas secuenciales por UID con proyección de red reducida
         const [usuarioUid, pasajeroUid, conductorUid] = await Promise.all([
             db.collection('usuarios').findOne({ uid: targetUserId }, projection),
             db.collection('pasajeros').findOne({ uid: targetUserId }, projection),
@@ -81,28 +112,21 @@ export const obtenerSaldo = async (req, res) => {
 
         let usuario = usuarioUid || pasajeroUid || conductorUid;
 
-        if (!usuario) {
-            // Intento secundario paralelizado buscando por ObjectId si el uid no arrojó resultados
-            try {
-                if (mongoose.Types.ObjectId.isValid(targetUserId)) {
-                    const objectId = new mongoose.Types.ObjectId(targetUserId);
-                    const [usuarioId, pasajeroId, conductorId] = await Promise.all([
-                        db.collection('usuarios').findOne({ _id: objectId }, projection),
-                        db.collection('pasajeros').findOne({ _id: objectId }, projection),
-                        db.collection('conductores').findOne({ _id: objectId }, projection)
-                    ]);
-                    usuario = usuarioId || pasajeroId || conductorId;
-                }
-            } catch (e) {
-                // El ID no tiene formato ObjectId válido, se ignora
-            }
+        if (!usuario && mongoose.Types.ObjectId.isValid(targetUserId)) {
+            const objectId = new mongoose.Types.ObjectId(targetUserId);
+            const [usuarioId, pasajeroId, conductorId] = await Promise.all([
+                db.collection('usuarios').findOne({ _id: objectId }, projection),
+                db.collection('pasajeros').findOne({ _id: objectId }, projection),
+                db.collection('conductores').findOne({ _id: objectId }, projection)
+            ]);
+            usuario = usuarioId || pasajeroId || conductorId;
         }
 
         if (!usuario) {
-            return res.status(404).json({ success: false, message: "Usuario no encontrado en los registros del sistema." });
+            return res.status(404).json({ success: false, message: 'Usuario no encontrado en los registros del sistema.' });
         }
 
-        const saldoActual = usuario.saldo ?? usuario.billetera?.saldo ?? 0;
+        const saldoActual = Math.round(Number(usuario.saldo ?? usuario.billetera?.saldo ?? 0));
 
         return res.status(200).json({
             success: true,
@@ -111,36 +135,37 @@ export const obtenerSaldo = async (req, res) => {
         });
 
     } catch (error) {
-        console.error("🚨 [WALLET-CONTROLLER-ERROR]:", error);
-        return res.status(500).json({ success: false, error: error?.message || "Error interno del servidor al consultar saldo." });
+        console.error('🚨 [WALLET-CONTROLLER-ERROR]:', error);
+        return res.status(500).json({ success: false, error: error?.message || 'Error interno del servidor al consultar saldo.' });
     }
 };
 
 /**
- * Consulta el historial de movimientos financieros del usuario autenticado (pasajero/conductor/usuario).
+ * Consulta el historial de movimientos financieros del usuario autenticado.
  */
 export const obtenerHistorialMovimientos = async (req, res) => {
     try {
         const uid = req.user?.uid || req.user?.id;
-        
+
         if (!uid) {
-            return res.status(400).json({ success: false, message: "ID de usuario autenticado no proporcionado." });
+            return res.status(400).json({ success: false, message: 'ID de usuario autenticado no proporcionado.' });
         }
 
         const db = mongoose.connection.db;
         if (!db) {
-            return res.status(503).json({ success: false, message: "Base de datos no inicializada" });
+            return res.status(503).json({ success: false, message: 'Base de datos no inicializada' });
         }
 
         const historial = await db.collection('historialsaldos')
             .find({ $or: [{ pasajeroId: uid }, { usuarioId: uid }, { entidadId: uid }, { conductorId: uid }] })
             .sort({ createdAt: -1 })
+            .limit(100)
             .toArray();
 
         return res.status(200).json({ success: true, data: historial || [] });
     } catch (error) {
-        console.error("🚨 [OBTENER-HISTORIAL-ERROR]:", error);
-        return res.status(500).json({ success: false, message: error?.message || "Error al consultar historial de movimientos." });
+        console.error('🚨 [OBTENER-HISTORIAL-ERROR]:', error);
+        return res.status(500).json({ success: false, message: error?.message || 'Error al consultar historial de movimientos.' });
     }
 };
 
@@ -152,14 +177,14 @@ export const actualizarSaldo = async (req, res) => {
     try {
         const usuarioId = req.body?.usuarioId || req.body?.targetUserId || req.body?.id;
         const nuevoSaldoInput = req.body?.nuevoSaldo ?? req.body?.saldo;
-        const nuevoSaldo = Number(nuevoSaldoInput);
+        const nuevoSaldo = Math.round(Number(nuevoSaldoInput));
 
         if (!usuarioId) {
-            return res.status(400).json({ status: 'ERROR', success: false, message: "ID de usuario objetivo requerido (usuarioId)." });
+            return res.status(400).json({ status: 'ERROR', success: false, message: 'ID de usuario objetivo requerido (usuarioId).' });
         }
 
-        if (isNaN(nuevoSaldo) || nuevoSaldo < 0) {
-            return res.status(400).json({ status: 'ERROR', success: false, message: "El valor de nuevoSaldo debe ser un número válido no negativo." });
+        if (!Number.isFinite(nuevoSaldo) || nuevoSaldo < 0) {
+            return res.status(400).json({ status: 'ERROR', success: false, message: 'El valor de nuevoSaldo debe ser un entero válido no negativo.' });
         }
 
         let usuarioActualizado = null;
@@ -167,7 +192,7 @@ export const actualizarSaldo = async (req, res) => {
         await session.withTransaction(async () => {
             const db = mongoose.connection.db;
             if (!db) {
-                const err = new Error("Base de datos no inicializada.");
+                const err = new Error('Base de datos no inicializada.');
                 err.statusCode = 503;
                 throw err;
             }
@@ -201,14 +226,9 @@ export const actualizarSaldo = async (req, res) => {
 
                     const targetUid = targetDoc.uid || targetDoc._id.toString();
 
-                    // Actualización en cascada sobre la colección usuarios
                     if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
-                        const userCascadeFilter = mongoose.Types.ObjectId.isValid(targetUid)
-                            ? { $or: [{ uid: targetUid }, { _id: new mongoose.Types.ObjectId(targetUid) }] }
-                            : { uid: targetUid };
-
                         await db.collection('usuarios').updateMany(
-                            userCascadeFilter,
+                            construirFiltroCascadaUsuarios(targetDoc),
                             { $set: updateFields },
                             { session }
                         );
@@ -223,33 +243,31 @@ export const actualizarSaldo = async (req, res) => {
             }
 
             if (!encontrado) {
-                const err = new Error("Usuario no encontrado para actualizar saldo.");
+                const err = new Error('Usuario no encontrado para actualizar saldo.');
                 err.statusCode = 404;
                 throw err;
             }
         });
 
-        // Emisión en tiempo real a través de Socket.io post-transacción a todas las salas del usuario
         try {
             const io = req.app?.get('io');
             if (io && usuarioActualizado) {
                 const uid = usuarioActualizado.uid;
                 const payloadCliente = { saldo: nuevoSaldo, nuevoSaldo, usuarioId: uid };
                 const payloadAdmin = { usuarioId: uid, nuevoSaldo };
-
                 emitirSaldoSocket(io, uid, payloadCliente, payloadAdmin);
             }
         } catch (socketErr) {
-            console.warn("⚠️ [SOCKET-EMIT-WARNING]: No se pudo emitir evento de saldo:", socketErr?.message);
+            console.warn('⚠️ [SOCKET-EMIT-WARNING]: No se pudo emitir evento de saldo:', socketErr?.message);
         }
 
         return res.status(200).json({ status: 'OK', success: true, saldo: nuevoSaldo, nuevoSaldo });
     } catch (error) {
-        console.error("🚨 [ACTUALIZAR-SALDO-ERROR]:", error);
+        console.error('🚨 [ACTUALIZAR-SALDO-ERROR]:', error);
         return res.status(error.statusCode || 500).json({
             status: 'ERROR',
             success: false,
-            message: error?.message || "Error interno al actualizar saldo."
+            message: error?.message || 'Error interno al actualizar saldo.'
         });
     } finally {
         await session.endSession();
@@ -257,36 +275,58 @@ export const actualizarSaldo = async (req, res) => {
 };
 
 /**
- * Recarga de saldo con garantía ACID estricta mediante Mongoose session.withTransaction.
- * Evita condiciones de carrera en acreditaciones concurrentes y persiste la propiedad 'pasajeroId'.
+ * Recarga de saldo con garantía ACID estricta mediante Mongoose session.withTransaction e idempotencia opcional.
  */
 export const recargarSaldo = async (req, res) => {
     const session = await mongoose.startSession();
     try {
         const targetUserId = req.body?.targetUserId || req.body?.usuarioId || req.body?.id || req.user?.id || req.user?.uid;
         const montoInput = req.body?.monto || req.body?.montoRecarga;
-        const montoNumerico = Number(montoInput);
-        const motivo = req.body?.motivo || 'Recarga de saldo en billetera';
+        const montoNumerico = Math.round(Number(montoInput));
+        const motivo = req.body?.concepto || req.body?.motivo || 'Recarga de saldo en billetera';
         const metodoPago = req.body?.metodoPago || 'TRANSFERENCIA';
         const ejecutadoPor = req.user?.id || req.user?.uid || 'SISTEMA_RECARGAS';
         const rolEjecutor = req.user?.rol || req.user?.role || 'CLIENTE';
+        const idempotencyKey = (req.idempotencyKey || req.headers?.['x-idempotency-key'] || '').toString().trim() || null;
 
         if (!targetUserId) {
-            return res.status(400).json({ success: false, message: "ID de usuario objetivo requerido." });
+            return res.status(400).json({ success: false, message: 'ID de usuario objetivo requerido.' });
         }
 
-        if (isNaN(montoNumerico) || montoNumerico <= 0) {
-            return res.status(400).json({ success: false, message: "El monto de la recarga debe ser un número positivo mayor a cero." });
+        if (!Number.isFinite(montoNumerico) || montoNumerico <= 0) {
+            return res.status(400).json({ success: false, message: 'El monto de la recarga debe ser un número positivo mayor a cero.' });
         }
+
+        const db = mongoose.connection.db;
+        await asegurarIndiceIdempotencia(db);
 
         let resultadoTransaccion = null;
+        let esDuplicadaIdempotente = false;
 
         await session.withTransaction(async () => {
-            const db = mongoose.connection.db;
             if (!db) {
-                const err = new Error("Base de datos no inicializada.");
+                const err = new Error('Base de datos no inicializada.');
                 err.statusCode = 503;
                 throw err;
+            }
+
+            if (idempotencyKey) {
+                const txExistente = await db.collection('historialsaldos').findOne({ idempotencyKey }, { session });
+                if (txExistente) {
+                    esDuplicadaIdempotente = true;
+                    resultadoTransaccion = {
+                        transaccionId: txExistente._id.toString(),
+                        usuarioId: txExistente.usuarioId,
+                        pasajeroId: txExistente.pasajeroId,
+                        coleccionOrigen: txExistente.coleccionOrigen,
+                        saldoAnterior: txExistente.saldoAnterior,
+                        saldoNuevo: txExistente.saldoNuevo,
+                        monto: txExistente.monto,
+                        estadoOperativo: txExistente.estadoOperativoResultante,
+                        motivo: txExistente.motivo
+                    };
+                    return;
+                }
             }
 
             const queryFilter = mongoose.Types.ObjectId.isValid(targetUserId)
@@ -305,7 +345,7 @@ export const recargarSaldo = async (req, res) => {
                         coleccionOrigenFound = colName;
                     }
 
-                    const saldoAnterior = doc.saldo ?? doc.billetera?.saldo ?? 0;
+                    const saldoAnterior = Math.round(Number(doc.saldo ?? doc.billetera?.saldo ?? 0));
                     const saldoNuevo = saldoAnterior + montoNumerico;
                     const rolUsuario = doc.rol || doc.tipoUsuario || colName;
                     const nuevoEstadoOperativo = calcularEstadoOperativo(colName, rolUsuario, saldoNuevo, doc.estadoOperativo);
@@ -326,16 +366,9 @@ export const recargarSaldo = async (req, res) => {
                         { session }
                     );
 
-                    const targetUid = doc.uid || doc._id.toString();
-
-                    // Actualización en cascada sobre la colección usuarios si aplica
                     if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
-                        const userCascadeFilter = mongoose.Types.ObjectId.isValid(targetUid)
-                            ? { $or: [{ uid: targetUid }, { _id: new mongoose.Types.ObjectId(targetUid) }] }
-                            : { uid: targetUid };
-
                         await db.collection('usuarios').updateMany(
-                            userCascadeFilter,
+                            construirFiltroCascadaUsuarios(doc),
                             { $set: updateFields },
                             { session }
                         );
@@ -344,14 +377,14 @@ export const recargarSaldo = async (req, res) => {
             }
 
             if (!targetDocFound) {
-                const err = new Error("Usuario objetivo no encontrado en ninguna colección del sistema.");
+                const err = new Error('Usuario objetivo no encontrado en ninguna colección del sistema.');
                 err.statusCode = 404;
                 throw err;
             }
 
             const targetDoc = targetDocFound;
             const coleccionOrigen = coleccionOrigenFound;
-            const saldoAnterior = targetDoc.saldo ?? targetDoc.billetera?.saldo ?? 0;
+            const saldoAnterior = Math.round(Number(targetDoc.saldo ?? targetDoc.billetera?.saldo ?? 0));
             const saldoNuevo = saldoAnterior + montoNumerico;
             const rolUsuario = targetDoc.rol || targetDoc.tipoUsuario || coleccionOrigen;
             const nuevoEstadoOperativo = calcularEstadoOperativo(coleccionOrigen, rolUsuario, saldoNuevo, targetDoc.estadoOperativo);
@@ -361,6 +394,7 @@ export const recargarSaldo = async (req, res) => {
 
             const registroHistorial = {
                 _id: transaccionId,
+                ...(idempotencyKey ? { idempotencyKey } : {}),
                 usuarioId: targetUid,
                 pasajeroId: targetUid,
                 entidadId: targetUid,
@@ -396,64 +430,69 @@ export const recargarSaldo = async (req, res) => {
             };
         });
 
-        // Trazabilidad secundaria en Firestore post-transacción
-        try {
-            const firestoreDb = getFirestore();
-            if (firestoreDb && resultadoTransaccion) {
-                await firestoreDb.collection('transacciones').doc(resultadoTransaccion.transaccionId).set({
-                    ...resultadoTransaccion,
-                    tipoOperacion: 'RECARGA',
-                    timestamp: new Date().toISOString()
-                });
+        if (!esDuplicadaIdempotente && resultadoTransaccion) {
+            try {
+                const firestoreDb = getFirestore();
+                if (firestoreDb) {
+                    await firestoreDb.collection('transacciones').doc(resultadoTransaccion.transaccionId).set({
+                        ...resultadoTransaccion,
+                        tipoOperacion: 'RECARGA',
+                        timestamp: new Date().toISOString()
+                    });
 
-                const userRef = firestoreDb.collection(resultadoTransaccion.coleccionOrigen).doc(resultadoTransaccion.usuarioId);
-                const docSnap = await userRef.get();
-                if (docSnap.exists) {
-                    const firestoreUpdate = { saldo: resultadoTransaccion.saldoNuevo };
-                    if (resultadoTransaccion.estadoOperativo) {
-                        firestoreUpdate.estadoOperativo = resultadoTransaccion.estadoOperativo;
+                    const userRef = firestoreDb.collection(resultadoTransaccion.coleccionOrigen).doc(resultadoTransaccion.usuarioId);
+                    const docSnap = await userRef.get();
+                    if (docSnap.exists) {
+                        const firestoreUpdate = { saldo: resultadoTransaccion.saldoNuevo };
+                        if (resultadoTransaccion.estadoOperativo) {
+                            firestoreUpdate.estadoOperativo = resultadoTransaccion.estadoOperativo;
+                        }
+                        await userRef.update(firestoreUpdate);
                     }
-                    await userRef.update(firestoreUpdate);
                 }
+            } catch (fsError) {
+                console.warn('⚠️ [AUDITORIA-FIRESTORE-WARNING]: Error sincronizando auditoría en Firestore:', fsError?.message);
             }
-        } catch (fsError) {
-            console.warn("⚠️ [AUDITORIA-FIRESTORE-WARNING]: Error sincronizando auditoría en Firestore:", fsError?.message);
-        }
 
-        // Emisión de eventos Socket.io a todas las salas asociadas
-        try {
-            const io = req.app?.get('io');
-            if (io && resultadoTransaccion) {
-                const uid = resultadoTransaccion.usuarioId;
-                const payloadCliente = {
-                    saldo: resultadoTransaccion.saldoNuevo,
-                    nuevoSaldo: resultadoTransaccion.saldoNuevo,
-                    tipoOperacion: 'RECARGA',
-                    monto: montoNumerico,
-                    usuarioId: uid
-                };
-                const payloadAdmin = {
-                    ...resultadoTransaccion,
-                    tipoOperacion: 'RECARGA'
-                };
+            try {
+                const io = req.app?.get('io');
+                if (io) {
+                    const uid = resultadoTransaccion.usuarioId;
+                    const payloadCliente = {
+                        saldo: resultadoTransaccion.saldoNuevo,
+                        nuevoSaldo: resultadoTransaccion.saldoNuevo,
+                        tipoOperacion: 'RECARGA',
+                        monto: montoNumerico,
+                        usuarioId: uid
+                    };
+                    const payloadAdmin = {
+                        ...resultadoTransaccion,
+                        tipoOperacion: 'RECARGA'
+                    };
 
-                emitirSaldoSocket(io, uid, payloadCliente, payloadAdmin);
+                    emitirSaldoSocket(io, uid, payloadCliente, payloadAdmin);
+                }
+            } catch (socketErr) {
+                console.warn('⚠️ [SOCKET-EMIT-WARNING]: Error emitiendo socket de recarga:', socketErr?.message);
             }
-        } catch (socketErr) {
-            console.warn("⚠️ [SOCKET-EMIT-WARNING]: Error emitiendo socket de recarga:", socketErr?.message);
         }
 
         return res.status(200).json({
             success: true,
-            message: "Recarga de saldo procesada exitosamente con aislamiento atómico ACID.",
+            idempotentReplay: esDuplicadaIdempotente,
+            nuevoSaldo: resultadoTransaccion?.saldoNuevo ?? 0,
+            saldo: resultadoTransaccion?.saldoNuevo ?? 0,
+            message: esDuplicadaIdempotente
+                ? 'Operación ya procesada previamente (protección idempotente).'
+                : 'Recarga de saldo procesada exitosamente con aislamiento atómico ACID.',
             data: resultadoTransaccion
         });
 
     } catch (error) {
-        console.error("🚨 [RECARGAR-SALDO-ERROR]:", error);
+        console.error('🚨 [RECARGAR-SALDO-ERROR]:', error);
         return res.status(error.statusCode || 500).json({
             success: false,
-            message: error?.message || "Error interno al procesar la recarga de saldo."
+            message: error?.message || 'Error interno al procesar la recarga de saldo.'
         });
     } finally {
         await session.endSession();
@@ -461,35 +500,57 @@ export const recargarSaldo = async (req, res) => {
 };
 
 /**
- * Débito de saldo con garantía ACID estricta mediante Mongoose session.withTransaction.
- * Bloquea saldos negativos, previene race conditions en cobros y persiste la propiedad 'pasajeroId'.
+ * Débito de saldo con garantía ACID estricta mediante Mongoose session.withTransaction e idempotencia opcional.
  */
 export const debitarSaldo = async (req, res) => {
     const session = await mongoose.startSession();
     try {
         const targetUserId = req.body?.targetUserId || req.body?.usuarioId || req.body?.id || req.user?.id || req.user?.uid;
         const montoInput = req.body?.monto || req.body?.montoDebito;
-        const montoNumerico = Number(montoInput);
-        const motivo = req.body?.motivo || 'Débito / Cobro de comisión de billetera';
+        const montoNumerico = Math.round(Number(montoInput));
+        const motivo = req.body?.concepto || req.body?.motivo || 'Débito / Cobro de comisión de billetera';
         const ejecutadoPor = req.user?.id || req.user?.uid || 'SISTEMA_DEBITOS';
         const rolEjecutor = req.user?.rol || req.user?.role || 'SISTEMA';
+        const idempotencyKey = (req.idempotencyKey || req.headers?.['x-idempotency-key'] || '').toString().trim() || null;
 
         if (!targetUserId) {
-            return res.status(400).json({ success: false, message: "ID de usuario objetivo requerido." });
+            return res.status(400).json({ success: false, message: 'ID de usuario objetivo requerido.' });
         }
 
-        if (isNaN(montoNumerico) || montoNumerico <= 0) {
-            return res.status(400).json({ success: false, message: "El monto a debitar debe ser un número positivo mayor a cero." });
+        if (!Number.isFinite(montoNumerico) || montoNumerico <= 0) {
+            return res.status(400).json({ success: false, message: 'El monto a debitar debe ser un número positivo mayor a cero.' });
         }
+
+        const db = mongoose.connection.db;
+        await asegurarIndiceIdempotencia(db);
 
         let resultadoTransaccion = null;
+        let esDuplicadaIdempotente = false;
 
         await session.withTransaction(async () => {
-            const db = mongoose.connection.db;
             if (!db) {
-                const err = new Error("Base de datos no inicializada.");
+                const err = new Error('Base de datos no inicializada.');
                 err.statusCode = 503;
                 throw err;
+            }
+
+            if (idempotencyKey) {
+                const txExistente = await db.collection('historialsaldos').findOne({ idempotencyKey }, { session });
+                if (txExistente) {
+                    esDuplicadaIdempotente = true;
+                    resultadoTransaccion = {
+                        transaccionId: txExistente._id.toString(),
+                        usuarioId: txExistente.usuarioId,
+                        pasajeroId: txExistente.pasajeroId,
+                        coleccionOrigen: txExistente.coleccionOrigen,
+                        saldoAnterior: txExistente.saldoAnterior,
+                        saldoNuevo: txExistente.saldoNuevo,
+                        monto: txExistente.monto,
+                        estadoOperativo: txExistente.estadoOperativoResultante,
+                        motivo: txExistente.motivo
+                    };
+                    return;
+                }
             }
 
             const queryFilter = mongoose.Types.ObjectId.isValid(targetUserId)
@@ -508,10 +569,9 @@ export const debitarSaldo = async (req, res) => {
                         coleccionOrigenFound = colName;
                     }
 
-                    const saldoAnterior = doc.saldo ?? doc.billetera?.saldo ?? 0;
+                    const saldoAnterior = Math.round(Number(doc.saldo ?? doc.billetera?.saldo ?? 0));
                     const saldoNuevo = saldoAnterior - montoNumerico;
 
-                    // Bloqueo de saldo negativo dentro de la transacción
                     if (saldoNuevo < 0) {
                         const err = new Error(`Fondos insuficientes para realizar el débito. Saldo disponible: $${saldoAnterior} COP. Intenta debitar: $${montoNumerico} COP.`);
                         err.statusCode = 400;
@@ -537,16 +597,9 @@ export const debitarSaldo = async (req, res) => {
                         { session }
                     );
 
-                    const targetUid = doc.uid || doc._id.toString();
-
-                    // Actualización en cascada sobre la colección usuarios
                     if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
-                        const userCascadeFilter = mongoose.Types.ObjectId.isValid(targetUid)
-                            ? { $or: [{ uid: targetUid }, { _id: new mongoose.Types.ObjectId(targetUid) }] }
-                            : { uid: targetUid };
-
                         await db.collection('usuarios').updateMany(
-                            userCascadeFilter,
+                            construirFiltroCascadaUsuarios(doc),
                             { $set: updateFields },
                             { session }
                         );
@@ -555,14 +608,14 @@ export const debitarSaldo = async (req, res) => {
             }
 
             if (!targetDocFound) {
-                const err = new Error("Usuario objetivo no encontrado en ninguna colección del sistema.");
+                const err = new Error('Usuario objetivo no encontrado en ninguna colección del sistema.');
                 err.statusCode = 404;
                 throw err;
             }
 
             const targetDoc = targetDocFound;
             const coleccionOrigen = coleccionOrigenFound;
-            const saldoAnterior = targetDoc.saldo ?? targetDoc.billetera?.saldo ?? 0;
+            const saldoAnterior = Math.round(Number(targetDoc.saldo ?? targetDoc.billetera?.saldo ?? 0));
             const saldoNuevo = saldoAnterior - montoNumerico;
             const rolUsuario = targetDoc.rol || targetDoc.tipoUsuario || coleccionOrigen;
             const nuevoEstadoOperativo = calcularEstadoOperativo(coleccionOrigen, rolUsuario, saldoNuevo, targetDoc.estadoOperativo);
@@ -572,6 +625,7 @@ export const debitarSaldo = async (req, res) => {
 
             const registroHistorial = {
                 _id: transaccionId,
+                ...(idempotencyKey ? { idempotencyKey } : {}),
                 usuarioId: targetUid,
                 pasajeroId: targetUid,
                 entidadId: targetUid,
@@ -606,64 +660,69 @@ export const debitarSaldo = async (req, res) => {
             };
         });
 
-        // Trazabilidad secundaria en Firestore post-transacción
-        try {
-            const firestoreDb = getFirestore();
-            if (firestoreDb && resultadoTransaccion) {
-                await firestoreDb.collection('transacciones').doc(resultadoTransaccion.transaccionId).set({
-                    ...resultadoTransaccion,
-                    tipoOperacion: 'DEBITO',
-                    timestamp: new Date().toISOString()
-                });
+        if (!esDuplicadaIdempotente && resultadoTransaccion) {
+            try {
+                const firestoreDb = getFirestore();
+                if (firestoreDb) {
+                    await firestoreDb.collection('transacciones').doc(resultadoTransaccion.transaccionId).set({
+                        ...resultadoTransaccion,
+                        tipoOperacion: 'DEBITO',
+                        timestamp: new Date().toISOString()
+                    });
 
-                const userRef = firestoreDb.collection(resultadoTransaccion.coleccionOrigen).doc(resultadoTransaccion.usuarioId);
-                const docSnap = await userRef.get();
-                if (docSnap.exists) {
-                    const firestoreUpdate = { saldo: resultadoTransaccion.saldoNuevo };
-                    if (resultadoTransaccion.estadoOperativo) {
-                        firestoreUpdate.estadoOperativo = resultadoTransaccion.estadoOperativo;
+                    const userRef = firestoreDb.collection(resultadoTransaccion.coleccionOrigen).doc(resultadoTransaccion.usuarioId);
+                    const docSnap = await userRef.get();
+                    if (docSnap.exists) {
+                        const firestoreUpdate = { saldo: resultadoTransaccion.saldoNuevo };
+                        if (resultadoTransaccion.estadoOperativo) {
+                            firestoreUpdate.estadoOperativo = resultadoTransaccion.estadoOperativo;
+                        }
+                        await userRef.update(firestoreUpdate);
                     }
-                    await userRef.update(firestoreUpdate);
                 }
+            } catch (fsError) {
+                console.warn('⚠️ [AUDITORIA-FIRESTORE-WARNING]: Error sincronizando auditoría en Firestore:', fsError?.message);
             }
-        } catch (fsError) {
-            console.warn("⚠️ [AUDITORIA-FIRESTORE-WARNING]: Error sincronizando auditoría en Firestore:", fsError?.message);
-        }
 
-        // Emisión de eventos Socket.io a todas las salas asociadas
-        try {
-            const io = req.app?.get('io');
-            if (io && resultadoTransaccion) {
-                const uid = resultadoTransaccion.usuarioId;
-                const payloadCliente = {
-                    saldo: resultadoTransaccion.saldoNuevo,
-                    nuevoSaldo: resultadoTransaccion.saldoNuevo,
-                    tipoOperacion: 'DEBITO',
-                    monto: montoNumerico,
-                    usuarioId: uid
-                };
-                const payloadAdmin = {
-                    ...resultadoTransaccion,
-                    tipoOperacion: 'DEBITO'
-                };
+            try {
+                const io = req.app?.get('io');
+                if (io) {
+                    const uid = resultadoTransaccion.usuarioId;
+                    const payloadCliente = {
+                        saldo: resultadoTransaccion.saldoNuevo,
+                        nuevoSaldo: resultadoTransaccion.saldoNuevo,
+                        tipoOperacion: 'DEBITO',
+                        monto: montoNumerico,
+                        usuarioId: uid
+                    };
+                    const payloadAdmin = {
+                        ...resultadoTransaccion,
+                        tipoOperacion: 'DEBITO'
+                    };
 
-                emitirSaldoSocket(io, uid, payloadCliente, payloadAdmin);
+                    emitirSaldoSocket(io, uid, payloadCliente, payloadAdmin);
+                }
+            } catch (socketErr) {
+                console.warn('⚠️ [SOCKET-EMIT-WARNING]: Error emitiendo socket de débito:', socketErr?.message);
             }
-        } catch (socketErr) {
-            console.warn("⚠️ [SOCKET-EMIT-WARNING]: Error emitiendo socket de débito:", socketErr?.message);
         }
 
         return res.status(200).json({
             success: true,
-            message: "Débito de saldo procesado exitosamente con aislamiento atómico ACID.",
+            idempotentReplay: esDuplicadaIdempotente,
+            nuevoSaldo: resultadoTransaccion?.saldoNuevo ?? 0,
+            saldo: resultadoTransaccion?.saldoNuevo ?? 0,
+            message: esDuplicadaIdempotente
+                ? 'Débito ya procesado previamente (protección idempotente).'
+                : 'Débito de saldo procesado exitosamente con aislamiento atómico ACID.',
             data: resultadoTransaccion
         });
 
     } catch (error) {
-        console.error("🚨 [DEBITAR-SALDO-ERROR]:", error);
+        console.error('🚨 [DEBITAR-SALDO-ERROR]:', error);
         return res.status(error.statusCode || 500).json({
             success: false,
-            message: error?.message || "Error interno al procesar el débito de saldo."
+            message: error?.message || 'Error interno al procesar el débito de saldo.'
         });
     } finally {
         await session.endSession();
@@ -672,7 +731,7 @@ export const debitarSaldo = async (req, res) => {
 
 /**
  * Endpoint de nivel Admin/CEO para recargas o débitos manuales sobre Pasajeros, Conductores y Despachadores.
- * Utiliza session.withTransaction() para asegurar consistencia ACID atómica y persiste la propiedad 'pasajeroId'.
+ * Garantiza aislamiento ACID e idempotencia estricta por X-Idempotency-Key dentro de la transacción MongoDB.
  */
 export const gestionarSaldoManual = async (req, res) => {
     const session = await mongoose.startSession();
@@ -680,38 +739,62 @@ export const gestionarSaldoManual = async (req, res) => {
         const adminId = req.user?.id || req.user?.uid;
         const adminRol = req.user?.rol || req.user?.role;
 
-        // Validar permisos de acceso (Admin / CEO / Nivel 99)
         const accessLevel = req.user?.access_level !== undefined ? Number(req.user.access_level) : 0;
         const esAutorizado = accessLevel >= 99 || ['ADMIN', 'CEO', 'ADMINISTRADOR'].includes(adminRol?.toUpperCase());
 
         if (!adminId || !esAutorizado) {
-            return res.status(403).json({ success: false, message: "Acceso denegado. Se requieren privilegios de Admin/CEO." });
+            return res.status(403).json({ success: false, message: 'Acceso denegado. Se requieren privilegios de Admin/CEO.' });
         }
 
         const targetUserId = req.body?.targetUserId || req.body?.usuarioId || req.body?.id || req.query?.targetUserId || req.query?.usuarioId || req.query?.id;
-        const { tipoOperacion, monto, motivo } = req.body || {};
+        const { tipoOperacion, monto } = req.body || {};
+        const motivoFinal = (req.body?.concepto || req.body?.motivo || 'Ajuste manual de saldo por administración').toString().trim();
+        const idempotencyKey = (req.idempotencyKey || req.headers?.['x-idempotency-key'] || '').toString().trim() || null;
 
         if (!targetUserId) {
-            return res.status(400).json({ success: false, message: "ID de usuario objetivo no proporcionado (targetUserId)" });
+            return res.status(400).json({ success: false, message: 'ID de usuario objetivo no proporcionado (targetUserId)' });
         }
 
         if (!['RECARGA', 'DEBITO'].includes(tipoOperacion?.toUpperCase())) {
             return res.status(400).json({ success: false, message: "Tipo de operación inválido. Use 'RECARGA' o 'DEBITO'." });
         }
 
-        const montoNumerico = Number(monto);
-        if (isNaN(montoNumerico) || montoNumerico <= 0) {
-            return res.status(400).json({ success: false, message: "El monto debe ser un número positivo mayor a cero." });
+        const montoNumerico = Math.round(Number(monto));
+        if (!Number.isFinite(montoNumerico) || montoNumerico <= 0) {
+            return res.status(400).json({ success: false, message: 'El monto debe ser un número positivo mayor a cero.' });
         }
 
+        const db = mongoose.connection.db;
+        await asegurarIndiceIdempotencia(db);
+
         let resultadoTransaccion = null;
+        let esDuplicadaIdempotente = false;
 
         await session.withTransaction(async () => {
-            const db = mongoose.connection.db;
             if (!db) {
-                const err = new Error("Base de datos no inicializada.");
+                const err = new Error('Base de datos no inicializada.');
                 err.statusCode = 503;
                 throw err;
+            }
+
+            // 🛡️ Verificación atómica de idempotencia dentro de la sesión ACID
+            if (idempotencyKey) {
+                const txExistente = await db.collection('historialsaldos').findOne({ idempotencyKey }, { session });
+                if (txExistente) {
+                    esDuplicadaIdempotente = true;
+                    resultadoTransaccion = {
+                        transaccionId: txExistente._id.toString(),
+                        usuarioId: txExistente.usuarioId,
+                        pasajeroId: txExistente.pasajeroId,
+                        coleccionOrigen: txExistente.coleccionOrigen,
+                        saldoAnterior: txExistente.saldoAnterior,
+                        saldoNuevo: txExistente.saldoNuevo,
+                        monto: txExistente.monto,
+                        estadoOperativo: txExistente.estadoOperativoResultante,
+                        tipoOperacion: txExistente.tipoOperacion
+                    };
+                    return;
+                }
             }
 
             const queryFilter = mongoose.Types.ObjectId.isValid(targetUserId)
@@ -730,7 +813,7 @@ export const gestionarSaldoManual = async (req, res) => {
                         coleccionOrigenFound = colName;
                     }
 
-                    const saldoAnterior = doc.saldo ?? doc.billetera?.saldo ?? 0;
+                    const saldoAnterior = Math.round(Number(doc.saldo ?? doc.billetera?.saldo ?? 0));
                     const esRecarga = tipoOperacion.toUpperCase() === 'RECARGA';
                     const ajusteMonto = esRecarga ? montoNumerico : -montoNumerico;
                     const saldoNuevo = saldoAnterior + ajusteMonto;
@@ -760,16 +843,9 @@ export const gestionarSaldoManual = async (req, res) => {
                         { session }
                     );
 
-                    const targetUid = doc.uid || doc._id.toString();
-
-                    // Actualización en cascada sobre la colección usuarios
                     if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
-                        const userCascadeFilter = mongoose.Types.ObjectId.isValid(targetUid)
-                            ? { $or: [{ uid: targetUid }, { _id: new mongoose.Types.ObjectId(targetUid) }] }
-                            : { uid: targetUid };
-
                         await db.collection('usuarios').updateMany(
-                            userCascadeFilter,
+                            construirFiltroCascadaUsuarios(doc),
                             { $set: updateFields },
                             { session }
                         );
@@ -778,14 +854,14 @@ export const gestionarSaldoManual = async (req, res) => {
             }
 
             if (!targetDocFound) {
-                const err = new Error("Usuario objetivo no encontrado en ninguna colección del sistema.");
+                const err = new Error('Usuario objetivo no encontrado en ninguna colección del sistema.');
                 err.statusCode = 404;
                 throw err;
             }
 
             const targetDoc = targetDocFound;
             const coleccionOrigen = coleccionOrigenFound;
-            const saldoAnterior = targetDoc.saldo ?? targetDoc.billetera?.saldo ?? 0;
+            const saldoAnterior = Math.round(Number(targetDoc.saldo ?? targetDoc.billetera?.saldo ?? 0));
             const esRecarga = tipoOperacion.toUpperCase() === 'RECARGA';
             const ajusteMonto = esRecarga ? montoNumerico : -montoNumerico;
             const saldoNuevo = saldoAnterior + ajusteMonto;
@@ -797,6 +873,7 @@ export const gestionarSaldoManual = async (req, res) => {
 
             const registroHistorial = {
                 _id: transaccionId,
+                ...(idempotencyKey ? { idempotencyKey } : {}),
                 usuarioId: targetUid,
                 pasajeroId: targetUid,
                 entidadId: targetUid,
@@ -808,7 +885,8 @@ export const gestionarSaldoManual = async (req, res) => {
                 monto: montoNumerico,
                 saldoAnterior,
                 saldoNuevo,
-                motivo: motivo || 'Ajuste manual de saldo por administración',
+                motivo: motivoFinal,
+                concepto: motivoFinal,
                 ejecutadoPor: adminId,
                 rolEjecutor: adminRol,
                 estadoOperativoResultante: nuevoEstadoOperativo,
@@ -831,77 +909,86 @@ export const gestionarSaldoManual = async (req, res) => {
             };
         });
 
-        // Trazabilidad y Auditoría Asíncrona en Firestore
-        try {
-            const firestoreDb = getFirestore();
-            if (firestoreDb && resultadoTransaccion) {
-                const registrarAuditoriaFirestore = async () => {
-                    await firestoreDb.collection('transacciones').doc(resultadoTransaccion.transaccionId).set({
-                        ...resultadoTransaccion,
-                        motivo: motivo || 'Ajuste manual de saldo por administración',
-                        ejecutadoPor: adminId,
-                        rolEjecutor: adminRol,
-                        timestamp: new Date().toISOString()
-                    });
+        // Trazabilidad y Auditoría Asíncrona en Firestore solo si no es repetición idempotente
+        if (!esDuplicadaIdempotente && resultadoTransaccion) {
+            try {
+                const firestoreDb = getFirestore();
+                if (firestoreDb) {
+                    const registrarAuditoriaFirestore = async () => {
+                        await firestoreDb.collection('transacciones').doc(resultadoTransaccion.transaccionId).set({
+                            ...resultadoTransaccion,
+                            motivo: motivoFinal,
+                            ejecutadoPor: adminId,
+                            rolEjecutor: adminRol,
+                            timestamp: new Date().toISOString()
+                        });
 
-                    const userRef = firestoreDb.collection(resultadoTransaccion.coleccionOrigen).doc(resultadoTransaccion.usuarioId);
-                    const docSnap = await userRef.get();
-                    if (docSnap.exists) {
-                        const firestoreUpdate = { saldo: resultadoTransaccion.saldoNuevo };
-                        if (resultadoTransaccion.estadoOperativo) {
-                            firestoreUpdate.estadoOperativo = resultadoTransaccion.estadoOperativo;
+                        const userRef = firestoreDb.collection(resultadoTransaccion.coleccionOrigen).doc(resultadoTransaccion.usuarioId);
+                        const docSnap = await userRef.get();
+                        if (docSnap.exists) {
+                            const firestoreUpdate = { saldo: resultadoTransaccion.saldoNuevo };
+                            if (resultadoTransaccion.estadoOperativo) {
+                                firestoreUpdate.estadoOperativo = resultadoTransaccion.estadoOperativo;
+                            }
+                            await userRef.update(firestoreUpdate);
                         }
-                        await userRef.update(firestoreUpdate);
-                    }
-                };
+                    };
 
-                registrarAuditoriaFirestore().catch(fsError => {
-                    console.warn("⚠️ [AUDITORIA-FIRESTORE-WARNING]: Error sincronizando auditoría en Firestore:", fsError?.message);
-                });
+                    registrarAuditoriaFirestore().catch(fsError => {
+                        console.warn('⚠️ [AUDITORIA-FIRESTORE-WARNING]: Error sincronizando auditoría en Firestore:', fsError?.message);
+                    });
+                }
+            } catch (fsError) {
+                console.warn('⚠️ [AUDITORIA-FIRESTORE-WARNING]: Error inicializando auditoría asíncrona en Firestore:', fsError?.message);
             }
-        } catch (fsError) {
-            console.warn("⚠️ [AUDITORIA-FIRESTORE-WARNING]: Error inicializando auditoría asíncrona en Firestore:", fsError?.message);
+
+            try {
+                const io = req.app?.get('io');
+                if (io) {
+                    const uidTarget = resultadoTransaccion.usuarioId;
+
+                    const payloadCliente = {
+                        saldo: resultadoTransaccion.saldoNuevo,
+                        nuevoSaldo: resultadoTransaccion.saldoNuevo,
+                        tipoOperacion: tipoOperacion.toUpperCase(),
+                        monto: montoNumerico,
+                        usuarioId: uidTarget
+                    };
+
+                    const payloadAdmin = {
+                        usuarioId: uidTarget,
+                        targetUserId,
+                        nuevoSaldo: resultadoTransaccion.saldoNuevo,
+                        saldoAnterior: resultadoTransaccion.saldoAnterior,
+                        monto: montoNumerico,
+                        tipoOperacion: tipoOperacion.toUpperCase(),
+                        ejecutadoPor: adminId,
+                        estadoOperativo: resultadoTransaccion.estadoOperativo
+                    };
+
+                    const uidsParaEmitir = Array.from(new Set([uidTarget, targetUserId].filter(Boolean)));
+                    uidsParaEmitir.forEach((uid) => {
+                        emitirSaldoSocket(io, uid, payloadCliente, payloadAdmin);
+                    });
+                }
+            } catch (socketError) {
+                console.warn('⚠️ [SOCKET-EMIT-WARNING]: Error emitiendo evento de saldo vía Socket.io:', socketError?.message);
+            }
         }
 
-        // Emisión de eventos en tiempo real mediante Socket.io a todas las salas de usuario
-        try {
-            const io = req.app?.get('io');
-            if (io && resultadoTransaccion) {
-                const uidTarget = resultadoTransaccion.usuarioId;
-
-                const payloadCliente = {
-                    saldo: resultadoTransaccion.saldoNuevo,
-                    nuevoSaldo: resultadoTransaccion.saldoNuevo,
-                    tipoOperacion: tipoOperacion.toUpperCase(),
-                    monto: montoNumerico,
-                    usuarioId: uidTarget
-                };
-
-                const payloadAdmin = {
-                    usuarioId: uidTarget,
-                    targetUserId,
-                    nuevoSaldo: resultadoTransaccion.saldoNuevo,
-                    saldoAnterior: resultadoTransaccion.saldoAnterior,
-                    monto: montoNumerico,
-                    tipoOperacion: tipoOperacion.toUpperCase(),
-                    ejecutadoPor: adminId,
-                    estadoOperativo: resultadoTransaccion.estadoOperativo
-                };
-
-                const uidsParaEmitir = Array.from(new Set([uidTarget, targetUserId].filter(Boolean)));
-                uidsParaEmitir.forEach((uid) => {
-                    emitirSaldoSocket(io, uid, payloadCliente, payloadAdmin);
-                });
-            }
-        } catch (socketError) {
-            console.warn("⚠️ [SOCKET-EMIT-WARNING]: Error emitiendo evento de saldo vía Socket.io:", socketError?.message);
-        }
+        const saldoFinal = resultadoTransaccion?.saldoNuevo ?? 0;
 
         return res.status(200).json({
             success: true,
-            message: 'Operación realizada con éxito',
+            idempotentReplay: esDuplicadaIdempotente,
+            nuevoSaldo: saldoFinal,
+            saldo: saldoFinal,
+            message: esDuplicadaIdempotente
+                ? 'Operación ya aplicada previamente (idempotencia garantizada).'
+                : 'Operación realizada con éxito',
             data: {
-                nuevoSaldo: resultadoTransaccion?.saldoNuevo ?? 0,
+                nuevoSaldo: saldoFinal,
+                saldo: saldoFinal,
                 usuarioId: resultadoTransaccion?.usuarioId || targetUserId,
                 transaccion: {
                     id: resultadoTransaccion?.transaccionId || null,
@@ -913,10 +1000,10 @@ export const gestionarSaldoManual = async (req, res) => {
         });
 
     } catch (error) {
-        console.error("🚨 [GESTIONAR-SALDO-MANUAL-ERROR]:", error);
+        console.error('🚨 [GESTIONAR-SALDO-MANUAL-ERROR]:', error);
         return res.status(error.statusCode || 500).json({
             success: false,
-            message: error?.message || "Error interno del servidor al procesar el ajuste de saldo manual."
+            message: error?.message || 'Error interno del servidor al procesar el ajuste de saldo manual.'
         });
     } finally {
         await session.endSession();

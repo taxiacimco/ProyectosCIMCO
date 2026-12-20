@@ -1,28 +1,31 @@
-// Versión Arquitectura: V21.5 - Sanitización y Preservación de Identificadores (_id / uid) en Payload y Parámetros de Rutas
+// Versión Arquitectura: V22.0 - Blindaje de Idempotencia Perimetral, Validación de Monto y Preservación de targetUserId
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\billetera\wallet.routes.js
- * Misión: Exponer las rutas de gestión de billetera bajo Clean Architecture, asegurando la compatibilidad
- * estricta del middleware de autenticación (verificarToken / authMiddleware) y previniendo errores de decodificación,
- * registrando explícitamente los endpoints de saldo, historial, recargar y debitar saldo protegidos por autenticación.
- * Ajuste V21.5: Inclusión de middleware de sanitización y preservación estricta de identificadores (_id, uid, id, usuarioId, targetId)
- * en req.body, req.params y req.query para asegurar el emparejamiento unívoco entre colecciones y servicios de billetera.
+ * Ubicación: backend/src/modules/billetera/wallet.routes.js
+ * Misión: Exponer las rutas de gestión de billetera bajo Clean Architecture con validación estricta
+ * de autenticación, roles administrativos, llaves de idempotencia (UUID v4) y sanitización de identificadores.
  */
 
 import { Router } from 'express';
-import { obtenerSaldo, obtenerHistorialMovimientos, gestionarSaldoManual, recargarSaldo, debitarSaldo } from './wallet.controller.js';
+import {
+    obtenerSaldo,
+    obtenerHistorialMovimientos,
+    gestionarSaldoManual,
+    recargarSaldo,
+    debitarSaldo
+} from './wallet.controller.js';
 import * as walletController from './wallet.controller.js';
 import authMiddlewareModule from '../../middleware/auth.middleware.js';
 
-// Resolución y normalización segura del middleware de autenticación (soporta default, exportaciones nombradas o función directa)
-const authMiddleware = 
-    authMiddlewareModule?.verificarToken || 
-    authMiddlewareModule?.default || 
+// Resolución y normalización segura del middleware de autenticación
+const authMiddleware =
+    authMiddlewareModule?.verificarToken ||
+    authMiddlewareModule?.default ||
     (typeof authMiddlewareModule === 'function' ? authMiddlewareModule : null);
 
 // Resolución segura del middleware de verificación de rol administrador central / CEO
-const esAdminCentralMiddleware = 
+const esAdminCentralMiddleware =
     authMiddlewareModule?.esAdminCentralMiddleware ||
-    authMiddlewareModule?.esAdminCentral || 
+    authMiddlewareModule?.esAdminCentral ||
     authMiddlewareModule?.esAdmin ||
     ((req, res, next) => {
         const usuario = req.usuario || req.user;
@@ -31,32 +34,34 @@ const esAdminCentralMiddleware =
         if (level >= 99 || ['ADMIN', 'CEO', 'ADMINISTRADOR'].includes(rol)) {
             return next();
         }
-        return res.status(403).json({ success: false, message: "Acceso denegado: Requiere privilegios de Administrador Central / CEO." });
+        return res.status(403).json({
+            success: false,
+            message: 'Acceso denegado: Requiere privilegios de Administrador Central / CEO.'
+        });
     });
 
 if (!authMiddleware || typeof authMiddleware !== 'function') {
-    console.error("⚠️ [CIMCO-WALLET-ROUTES] Error crítico: authMiddleware no pudo resolverse como función válida.");
+    console.error('⚠️ [CIMCO-WALLET-ROUTES] Error crítico: authMiddleware no pudo resolverse como función válida.');
 }
 
 const router = Router();
 
 /**
- * 🛡️ Middleware de Sanitización y Preservación de Identificadores (_id, uid, id, usuarioId, targetId)
- * Garantiza que los identificadores de MongoDB, Firebase Auth y Billetera se mantengan intactos,
- * limpios de espacios en blanco y sin transformaciones destructivas que afecten el emparejamiento entre colecciones.
+ * 🛡️ Middleware de Sanitización y Preservación de Identificadores
  */
 const sanitizarIdentificadoresPayload = (req, res, next) => {
     const sanitizarColeccion = (obj) => {
         if (!obj || typeof obj !== 'object') return;
-        const camposTarget = ['_id', 'uid', 'id', 'usuarioId', 'targetId', 'conductorId', 'pasajeroId', 'despachadorId', 'transaccionId', 'billeteraId'];
+        const camposTarget = [
+            '_id', 'uid', 'id', 'usuarioId', 'targetId', 'targetUserId',
+            'conductorId', 'pasajeroId', 'despachadorId', 'transaccionId', 'billeteraId'
+        ];
 
         camposTarget.forEach((campo) => {
-            if (obj[campo] !== undefined && obj[campo] !== null) {
-                if (typeof obj[campo] === 'string') {
-                    const valorLimpio = obj[campo].trim();
-                    if (valorLimpio.length > 0) {
-                        obj[campo] = valorLimpio;
-                    }
+            if (typeof obj[campo] === 'string') {
+                const valorLimpio = obj[campo].trim();
+                if (valorLimpio.length > 0) {
+                    obj[campo] = valorLimpio;
                 }
             }
         });
@@ -67,28 +72,57 @@ const sanitizarIdentificadoresPayload = (req, res, next) => {
         if (req.body) sanitizarColeccion(req.body);
         if (req.query) sanitizarColeccion(req.query);
     } catch (err) {
-        console.error('⚠️ [WALLET-ROUTES-SANITY] Error al sanitizar identificadores de la petición:', err);
+        console.error('⚠️ [WALLET-ROUTES-SANITY] Error al sanitizar identificadores:', err);
     }
 
     next();
 };
 
-// Inyección del middleware de sanitización a nivel global de router
+/**
+ * 🔐 Middleware de Validación Financiera e Idempotencia Perimetral
+ * Evita abrir transacciones ACID en MongoDB si el monto es inválido o falta X-Idempotency-Key.
+ */
+const validarOperacionFinanciera = ({ exigirIdempotencyKey = false } = {}) => (req, res, next) => {
+    const idempotencyKey = (req.headers['x-idempotency-key'] || '').toString().trim();
+
+    if (exigirIdempotencyKey && !idempotencyKey) {
+        return res.status(400).json({
+            success: false,
+            error: 'Cabecera X-Idempotency-Key requerida para garantizar unicidad de la transacción financiera.'
+        });
+    }
+
+    if (idempotencyKey) {
+        req.idempotencyKey = idempotencyKey;
+    }
+
+    if (req.body && req.body.monto !== undefined) {
+        const montoNormalizado = Math.round(Number(req.body.monto));
+        if (!Number.isFinite(montoNormalizado) || montoNormalizado <= 0) {
+            return res.status(400).json({
+                success: false,
+                error: 'El monto de la operación debe ser un entero positivo mayor a $0 COP.'
+            });
+        }
+        req.body.monto = montoNormalizado;
+    }
+
+    next();
+};
+
 router.use(sanitizarIdentificadoresPayload);
 
-// Middleware protector wrapper para garantizar ejecución segura de autenticación
 const requiereAutenticacion = (req, res, next) => {
     if (!authMiddleware) {
         return res.status(500).json({
             success: false,
-            error: "Error de configuración de seguridad: middleware de autenticación no disponible."
+            error: 'Error de configuración de seguridad: middleware de autenticación no disponible.'
         });
     }
     return authMiddleware(req, res, next);
 };
 
-// Helper dinámico anti-crash para despachar controladores específicos o usar gestionarSaldoManual como fallback
-const resolverHandler = (handlerNombre, fallbackHandler) => (req, res, next) => {
+const resolverHandler = (handlerNombre, fallbackHandler = null) => (req, res, next) => {
     const fn = walletController[handlerNombre] || fallbackHandler;
     if (typeof fn === 'function') {
         return fn(req, res, next);
@@ -104,14 +138,47 @@ router.get('/saldo', requiereAutenticacion, obtenerSaldo);
 router.get('/historial', requiereAutenticacion, resolverHandler('obtenerHistorialMovimientos', obtenerHistorialMovimientos));
 
 // 🛡️ RUTAS PROTEGIDAS DE OPERACIONES EN BILLETERA (RECARGA Y DÉBITO)
-router.post('/recargar', requiereAutenticacion, resolverHandler('recargarSaldo', recargarSaldo));
-router.post('/debitar', requiereAutenticacion, resolverHandler('debitarSaldo', debitarSaldo));
+router.post(
+    '/recargar',
+    requiereAutenticacion,
+    validarOperacionFinanciera({ exigirIdempotencyKey: false }),
+    resolverHandler('recargarSaldo', recargarSaldo)
+);
+
+router.post(
+    '/debitar',
+    requiereAutenticacion,
+    validarOperacionFinanciera({ exigirIdempotencyKey: false }),
+    resolverHandler('debitarSaldo', debitarSaldo)
+);
 
 // 🛡️ RUTAS PROTEGIDAS ADMIN/CEO: GESTIÓN DE SALDOS Y FONDOS GLOBALES
-router.post('/admin/operacion-manual', requiereAutenticacion, esAdminCentralMiddleware, gestionarSaldoManual);
-router.post('/recargas-manuales', requiereAutenticacion, esAdminCentralMiddleware, resolverHandler('recargarSaldoManual', gestionarSaldoManual));
-router.post('/ajustes-caja', requiereAutenticacion, esAdminCentralMiddleware, resolverHandler('ajustarCaja', gestionarSaldoManual));
-router.post('/reversiones', requiereAutenticacion, esAdminCentralMiddleware, resolverHandler('revertirTransaccion', gestionarSaldoManual));
-router.post('/conciliaciones', requiereAutenticacion, esAdminCentralMiddleware, resolverHandler('conciliarSaldos', gestionarSaldoManual));
+router.post(
+    '/admin/operacion-manual',
+    requiereAutenticacion,
+    esAdminCentralMiddleware,
+    validarOperacionFinanciera({ exigirIdempotencyKey: true }),
+    gestionarSaldoManual
+);
+
+router.post(
+    '/recargas-manuales',
+    requiereAutenticacion,
+    esAdminCentralMiddleware,
+    validarOperacionFinanciera({ exigirIdempotencyKey: true }),
+    resolverHandler('recargarSaldoManual', gestionarSaldoManual)
+);
+
+router.post(
+    '/ajustes-caja',
+    requiereAutenticacion,
+    esAdminCentralMiddleware,
+    validarOperacionFinanciera({ exigirIdempotencyKey: true }),
+    resolverHandler('ajustarCaja', gestionarSaldoManual)
+);
+
+// Sin fallback a gestionarSaldoManual para evitar mutaciones accidentales si no existe controlador específico
+router.post('/reversiones', requiereAutenticacion, esAdminCentralMiddleware, resolverHandler('revertirTransaccion'));
+router.post('/conciliaciones', requiereAutenticacion, esAdminCentralMiddleware, resolverHandler('conciliarSaldos'));
 
 export default router;
