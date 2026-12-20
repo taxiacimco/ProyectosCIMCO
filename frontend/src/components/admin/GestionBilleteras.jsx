@@ -1,26 +1,21 @@
-// Versión Arquitectura: V15.8 - Remoción de límite Firestore fallback y optimización de actualización local de saldo sin sobrecarga de red
+// Versión Arquitectura: V16.0 - Blindaje Producción: Token Híbrido, Timeout de Red e Idempotencia Persistente
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\components\admin\GestionBilleteras.jsx
+ * Ubicación: frontend/src/components/admin/GestionBilleteras.jsx
  * Misión: Monitoreo global de saldos y ejecución de ajustes de capital (Abono / Débito Manual) para todos los actores:
  *         Pasajeros, Mototaxistas, Motoparrilleros, Montacargas, Despachadores y Conductores.
- * Ajuste V15.8:
- *   1. Eliminación de limit(50) en la consulta fallback a Firestore para garantizar sincronización reactiva total en modo contingencia.
- *   2. Optimización de tráfico HTTP mediante la actualización local del estado en memoria utilizando la respuesta de la API REST (/api/billetera/admin/operacion-manual).
- *   3. Preservación del estándar visual CIMCO-UI V9.3 (Glassmorphism), defensa anti-undefined y deduplicación.
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { db, FIRESTORE_PATHS } from '@/config/firebase';
+import { db, auth, FIRESTORE_PATHS } from '@/config/firebase';
 import { collection, onSnapshot, query } from 'firebase/firestore';
-import { 
-    Wallet, Search, RefreshCw, ArrowUpRight, DollarSign, 
+import {
+    Wallet, Search, RefreshCw, ArrowUpRight, DollarSign,
     AlertCircle, CheckCircle2, ShieldAlert, ServerOff, Loader, Info
 } from 'lucide-react';
-// 🛡️ Importación del helper de deduplicación
 import { deduplicarEntidades } from '@/utils/deduplicar';
 
-// ✅ Normalización de API_BASE_URL para evitar sufijos '/api' duplicados
-const RAW_API_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
+// ✅ Normalización segura de API_BASE_URL (Puerto 8080 en local, sin localhost en producción)
+const RAW_API_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:8080' : '');
 const API_BASE_URL = RAW_API_URL.replace(/\/api\/?$/, '');
 
 // 🛡️ Helper global de desduplicación para el Frontend con garantía de _reactKey
@@ -46,12 +41,28 @@ const deduplicarUsuarios = (lista) => {
     }));
 };
 
-// 🔑 Helper de Generación de Claves de Idempotencia (UUID v4 / Cryptographic Fallback)
+// 🔑 Helper de Generación de Claves de Idempotencia (UUID v4)
 const generarIdempotencyKey = () => {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) {
         return crypto.randomUUID();
     }
     return `ik_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
+};
+
+// 🔐 Resolución híbrida de Token (JWT localStorage o Firebase Auth ID Token)
+const obtenerTokenAutorizacion = async () => {
+    const localToken = localStorage.getItem('cimco_token');
+    if (localToken && localToken !== 'null' && localToken !== 'undefined') {
+        return localToken;
+    }
+    try {
+        if (auth?.currentUser) {
+            return await auth.currentUser.getIdToken();
+        }
+    } catch (err) {
+        console.warn('⚠️ [CIMCO-AUTH] No se pudo obtener token de Firebase Auth:', err);
+    }
+    return '';
 };
 
 export const GestionBilleteras = () => {
@@ -61,13 +72,16 @@ export const GestionBilleteras = () => {
     const [busqueda, setBusqueda] = useState('');
     const [cuentaSeleccionada, setCuentaSeleccionada] = useState(null);
     const [montoRecarga, setMontoRecarga] = useState('');
+    const [referenciaComprobante, setReferenciaComprobante] = useState('');
     const [tipoOperacion, setTipoOperacion] = useState('RECARGA'); // 'RECARGA' | 'DEBITO'
     const [procesandoRecarga, setProcesandoRecarga] = useState(false);
     const [mensajeNotificacion, setMensajeNotificacion] = useState(null);
 
     const isMounted = useRef(true);
-    // 🛡️ Contenedor de funciones unsubscribe para prevención de fugas de memoria
     const unsubscribesRef = useRef([]);
+    const notifTimeoutRef = useRef(null);
+    // Conserva la misma llave de idempotencia si el admin reintenta la misma operación tras fallo de red
+    const pendingIdempotencyRef = useRef({ firma: '', key: '' });
 
     const limpiarSuscripciones = () => {
         unsubscribesRef.current.forEach(unsub => {
@@ -78,20 +92,20 @@ export const GestionBilleteras = () => {
 
     const mostrarNotificacion = (texto, tipo = 'exito') => {
         if (!isMounted.current) return;
+        if (notifTimeoutRef.current) clearTimeout(notifTimeoutRef.current);
         setMensajeNotificacion({ texto, tipo });
-        setTimeout(() => {
+        notifTimeoutRef.current = setTimeout(() => {
             if (isMounted.current) setMensajeNotificacion(null);
-        }, 4000);
+        }, 4500);
     };
 
-    // Helper para formatear nombres de nodos de la flota
     const obtenerNombreMostrar = (nodo) => {
         if (!nodo) return 'NODO DESCONOCIDO';
-        const nombreDirecto = nodo.nombreUsuario || 
-                              nodo.nombreCompleto || 
-                              nodo.nombre || 
-                              nodo.fullName || 
-                              nodo.displayName || 
+        const nombreDirecto = nodo.nombreUsuario ||
+                              nodo.nombreCompleto ||
+                              nodo.nombre ||
+                              nodo.fullName ||
+                              nodo.displayName ||
                               nodo.userName;
 
         if (nombreDirecto && nombreDirecto !== 'SIN REGISTRO') {
@@ -105,7 +119,6 @@ export const GestionBilleteras = () => {
         return `ACTOR ${(nodo.rol || nodo.role || nodo.subrol || 'USUARIO').toUpperCase()}`;
     };
 
-    // 📋 Matriz de Reglas de Comisión según el rol/subrol
     const obtenerReglaComision = (rol, subrol) => {
         const val = (subrol || rol || '').toUpperCase();
         if (val.includes('MOTOTAXI') || val.includes('PARRILLERO')) {
@@ -126,61 +139,68 @@ export const GestionBilleteras = () => {
         return "Comisión Estándar de Plataforma | Min $2.000 COP";
     };
 
-    // 🚀 OBTENER BÓVEDAS GLOBALMENTE (API REST + FALLBACK FIRESTORE REACTIVO LECTURA SIN MEMORY LEAKS)
+    // 🚀 OBTENER BÓVEDAS GLOBALMENTE (API REST + FALLBACK FIRESTORE REACTIVO SOLO LECTURA)
     const obtenerBovedasGlobales = async () => {
         isMounted.current = true;
         setCargando(true);
         limpiarSuscripciones();
 
-        try {
-            const token = localStorage.getItem('cimco_token');
-            const res = await fetch(`${API_BASE_URL}/api/usuarios/directorio-global`, {
-                headers: {
-                    'Authorization': token ? `Bearer ${token}` : '',
-                    'Content-Type': 'application/json'
+        if (!API_BASE_URL) {
+            console.warn('⚠️ [CIMCO-BILLETERAS] VITE_API_BASE_URL no configurada. Activando modo contingencia Firestore.');
+        } else {
+            try {
+                const token = await obtenerTokenAutorizacion();
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+                const res = await fetch(`${API_BASE_URL}/api/usuarios/directorio-global`, {
+                    headers: {
+                        'Authorization': token ? `Bearer ${token}` : '',
+                        'Content-Type': 'application/json'
+                    },
+                    signal: controller.signal
+                });
+                clearTimeout(timeoutId);
+
+                if (res.ok) {
+                    const data = await res.json();
+                    const listaUsuariosBruta = data.usuarios || data.data || (Array.isArray(data) ? data : []);
+                    const listaUsuarios = deduplicarUsuarios(listaUsuariosBruta);
+
+                    if (isMounted.current) {
+                        const listaProcesada = listaUsuarios.map(u => {
+                            const rawSaldo = u.saldoWallet !== undefined ? u.saldoWallet : (u.billetera?.saldo !== undefined ? u.billetera.saldo : (u.saldo || u.balance || 0));
+                            const idResuelto = u.id || u._id || u.uid;
+                            return {
+                                ...u,
+                                _id: idResuelto,
+                                uid: idResuelto,
+                                id: idResuelto,
+                                nombre: obtenerNombreMostrar(u),
+                                telefono: u.telefono || 'N/A',
+                                email: u.email || 'SIN_CORREO',
+                                rol: u.rol || u.role || 'USUARIO',
+                                subrol: u.subrol,
+                                entidad: u.entidad,
+                                origen: u.origen || 'USUARIOS',
+                                saldo: Math.round(Number(rawSaldo) || 0),
+                                rawUserData: u
+                            };
+                        });
+
+                        setCuentas(listaProcesada);
+                        setCargando(false);
+                        return;
+                    }
                 }
-            });
-
-            if (res.ok) {
-                const data = await res.json();
-                const listaUsuariosBruta = data.usuarios || data.data || (Array.isArray(data) ? data : []);
-
-                // 🛡️ APLICAMOS FILTRO ANTI-DUPLICADOS A LA RESPUESTA
-                const listaUsuarios = deduplicarUsuarios(listaUsuariosBruta);
-
-                if (isMounted.current) {
-                    const listaProcesada = listaUsuarios.map(u => {
-                        const rawSaldo = u.saldoWallet !== undefined ? u.saldoWallet : (u.billetera?.saldo !== undefined ? u.billetera.saldo : (u.saldo || u.balance || 0));
-                        const idResuelto = u.id || u._id || u.uid;
-                        return {
-                            ...u,
-                            _id: idResuelto,
-                            uid: idResuelto,
-                            id: idResuelto,
-                            nombre: obtenerNombreMostrar(u),
-                            telefono: u.telefono || 'N/A',
-                            email: u.email || 'SIN_CORREO',
-                            rol: u.rol || u.role || 'USUARIO',
-                            subrol: u.subrol,
-                            entidad: u.entidad,
-                            origen: u.origen || 'USUARIOS',
-                            saldo: Math.round(Number(rawSaldo) || 0),
-                            rawUserData: u
-                        };
-                    });
-
-                    setCuentas(listaProcesada);
-                    setCargando(false);
-                    return; // Integración REST completada exitosamente
-                }
+            } catch (err) {
+                console.warn('⚠️ [CIMCO-BILLETERAS] Fallo al consultar directorio-global REST, ejecutando sincronización reactiva Firestore (Solo Lectura)...', err);
             }
-        } catch (err) {
-            console.warn('⚠️ [CIMCO-BILLETERAS] Fallo al consultar directorio-global REST, ejecutando sincronización reactiva Firestore (Solo Lectura)...', err);
         }
 
         if (!isMounted.current) return;
 
-        // Fallback Firestore en SOLO LECTURA si API REST no responde para consulta inicial
+        // Fallback Firestore en SOLO LECTURA
         const pathUsuarios = FIRESTORE_PATHS?.users || 'usuarios';
         const qUsers = query(collection(db, pathUsuarios));
 
@@ -209,9 +229,7 @@ export const GestionBilleteras = () => {
                     };
                 });
 
-                // 🛡️ APLICAMOS FILTRO ANTI-DUPLICADOS EN FIRESTORE
                 const listaUsers = deduplicarUsuarios(listaUsersBruta);
-
                 setCuentas(listaUsers);
                 setCargando(false);
             },
@@ -225,7 +243,6 @@ export const GestionBilleteras = () => {
         );
 
         const pathBilleteras = FIRESTORE_PATHS?.wallets || 'billeteras';
-        // 🎯 Sincronización reactiva sin límite restrictivo para modo contingencia
         const qWallets = query(collection(db, pathBilleteras));
 
         const unsubscribeWallets = onSnapshot(qWallets,
@@ -253,10 +270,10 @@ export const GestionBilleteras = () => {
         return () => {
             isMounted.current = false;
             limpiarSuscripciones();
+            if (notifTimeoutRef.current) clearTimeout(notifTimeoutRef.current);
         };
     }, []);
 
-    // Sincronización de saldos dinámicos combinados entre backend y mapas Firestore
     const cuentasMapeadas = cuentas.map(c => {
         const keyId = c.id || c._id || c.uid;
         const wData = walletsMap[keyId] || {};
@@ -270,10 +287,8 @@ export const GestionBilleteras = () => {
         };
     });
 
-    // 🔒 GARANTIZAR DEDUPLICACIÓN EN LAS CUENTAS UNIFICADAS
     const cuentasUnificadas = deduplicarUsuarios(cuentasMapeadas);
 
-    // Mantener la selección sincronizada en vivo ante variaciones de saldo
     useEffect(() => {
         if (cuentaSeleccionada) {
             const idSel = cuentaSeleccionada.id || cuentaSeleccionada._id || cuentaSeleccionada.uid;
@@ -286,7 +301,6 @@ export const GestionBilleteras = () => {
         }
     }, [walletsMap, cuentas]);
 
-    // 🔍 FILTRADO EN TIEMPO REAL MULTICRITERIO
     const cuentasFiltradas = cuentasUnificadas.filter(c => {
         const queryStr = busqueda.toLowerCase().trim();
         const nombre = (c.nombre || '').toLowerCase();
@@ -307,16 +321,20 @@ export const GestionBilleteras = () => {
     });
 
     const handleMontoChange = (e) => {
-        const valRaw = e.target.value.replace(/\D/g, ''); 
+        const valRaw = e.target.value.replace(/\D/g, '');
         setMontoRecarga(valRaw);
     };
 
-    // 💳 PROCESAR AJUSTE MULTIRROL DE SALDO EXCLUSIVAMENTE POR API REST CON ACTUALIZACIÓN LOCAL
+    // 💳 PROCESAR AJUSTE MULTIRROL DE SALDO EXCLUSIVAMENTE POR API REST CON IDEMPOTENCIA PERSISTENTE
     const ejecutarRecarga = async (e) => {
         e.preventDefault();
-        if (!cuentaSeleccionada || !montoRecarga) return;
+        if (!cuentaSeleccionada || !montoRecarga || procesandoRecarga) return;
 
-        // 🛡️ Manejo Numérico Seguro: Redondeo entero estricto
+        if (!API_BASE_URL) {
+            mostrarNotificacion('Error de configuración: VITE_API_BASE_URL no está definida.', 'error');
+            return;
+        }
+
         const montoLimpio = parseFloat(montoRecarga.toString().replace(/[^0-9.]/g, ''));
         const montoNumerico = Math.round(montoLimpio);
 
@@ -334,26 +352,36 @@ export const GestionBilleteras = () => {
 
         setProcesandoRecarga(true);
 
-        // 🔑 Generar Clave de Idempotencia Única por transacción
-        const idempotencyKey = generarIdempotencyKey();
-
-        // 🎯 RESOLUCIÓN FLEXIBLE DE IDENTIFICADOR DE DESTINATARIO (MongoDB / Firebase Auth)
         const destinatario = cuentaSeleccionada;
         const idTarget = destinatario.id || destinatario._id || destinatario.uid;
-        const motivoOperacion = tipoOperacion === 'DEBITO' ? 'Devolución de Saldo' : 'Recarga de Saldo';
 
-        // 🎯 ENDPOINT CENTRALIZADO Y PAYLOAD ESTANDARIZADO DE WALLET ADMIN
+        // 🔑 Reutilizar misma llave UUID si es un reintento de la misma transacción exacta
+        const firmaOperacion = `${idTarget}_${tipoOperacion}_${montoNumerico}`;
+        if (pendingIdempotencyRef.current.firma !== firmaOperacion) {
+            pendingIdempotencyRef.current = {
+                firma: firmaOperacion,
+                key: generarIdempotencyKey()
+            };
+        }
+        const idempotencyKey = pendingIdempotencyRef.current.key;
+
+        const baseMotivo = tipoOperacion === 'DEBITO' ? 'Devolución de Saldo' : 'Recarga de Saldo';
+        const refLimpia = referenciaComprobante.trim();
+        const motivoOperacion = refLimpia ? `${baseMotivo} (Ref: ${refLimpia})` : baseMotivo;
+
         const endpointDestino = `${API_BASE_URL}/api/billetera/admin/operacion-manual`;
-
         const payload = {
             targetUserId: idTarget,
             monto: Number(montoNumerico),
-            tipoOperacion, // 'RECARGA' | 'DEBITO'
+            tipoOperacion,
             concepto: motivoOperacion
         };
 
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 15000);
+
         try {
-            const token = localStorage.getItem('cimco_token');
+            const token = await obtenerTokenAutorizacion();
             const res = await fetch(endpointDestino, {
                 method: 'POST',
                 headers: {
@@ -361,34 +389,37 @@ export const GestionBilleteras = () => {
                     'Content-Type': 'application/json',
                     'X-Idempotency-Key': idempotencyKey
                 },
-                body: JSON.stringify(payload)
+                body: JSON.stringify(payload),
+                signal: controller.signal
             });
+            clearTimeout(timeoutId);
 
             const respuesta = await res.json().catch(() => ({}));
 
             if (res.ok && (respuesta.success || res.status === 200 || res.status === 201)) {
+                // Limpiar firma de idempotencia tras confirmación exitosa
+                pendingIdempotencyRef.current = { firma: '', key: '' };
+
                 if (isMounted.current) {
                     const msgConfirmacion = tipoOperacion === 'DEBITO'
                         ? `Devolución exitosa de $${montoNumerico.toLocaleString('es-CO')} COP a ${cuentaSeleccionada.nombre}`
                         : `Abono exitoso de $${montoNumerico.toLocaleString('es-CO')} COP a ${cuentaSeleccionada.nombre}`;
-                    
-                    // ⚡ Extracción del nuevo saldo devuelto por la API o cálculo de fallback local
-                    const nuevoSaldoDevuelto = respuesta.nuevoSaldo !== undefined 
-                        ? respuesta.nuevoSaldo 
-                        : (respuesta.saldo !== undefined 
-                            ? respuesta.saldo 
-                            : (respuesta.billetera?.saldo !== undefined 
-                                ? respuesta.billetera.saldo 
-                                : (respuesta.data?.saldo !== undefined 
-                                    ? respuesta.data.saldo 
-                                    : (tipoOperacion === 'DEBITO' 
-                                        ? Math.max(0, saldoDisponible - montoNumerico) 
+
+                    const nuevoSaldoDevuelto = respuesta.nuevoSaldo !== undefined
+                        ? respuesta.nuevoSaldo
+                        : (respuesta.saldo !== undefined
+                            ? respuesta.saldo
+                            : (respuesta.billetera?.saldo !== undefined
+                                ? respuesta.billetera.saldo
+                                : (respuesta.data?.saldo !== undefined
+                                    ? respuesta.data.saldo
+                                    : (tipoOperacion === 'DEBITO'
+                                        ? Math.max(0, saldoDisponible - montoNumerico)
                                         : saldoDisponible + montoNumerico))));
 
                     const nuevoSaldoCalculado = Math.round(Number(nuevoSaldoDevuelto) || 0);
 
-                    // 🚀 Optimización de Red: Actualización local directa en cuentas
-                    setCuentas(prevCuentas => 
+                    setCuentas(prevCuentas =>
                         (prevCuentas || []).map(u => {
                             const uId = u.id || u._id || u.uid;
                             if (uId === idTarget) {
@@ -406,7 +437,6 @@ export const GestionBilleteras = () => {
                         })
                     );
 
-                    // 🚀 Actualización local directa en mapa de billeteras
                     setWalletsMap(prevMap => {
                         if (!prevMap || !prevMap[idTarget]) return prevMap;
                         return {
@@ -421,6 +451,7 @@ export const GestionBilleteras = () => {
 
                     mostrarNotificacion(msgConfirmacion, 'exito');
                     setMontoRecarga('');
+                    setReferenciaComprobante('');
                     setCuentaSeleccionada(null);
                     setProcesandoRecarga(false);
                 }
@@ -429,15 +460,18 @@ export const GestionBilleteras = () => {
                 throw new Error(mensajeError);
             }
         } catch (err) {
+            clearTimeout(timeoutId);
             console.error('❌ [CIMCO-RECARGA-ERROR]:', err);
             if (isMounted.current) {
-                mostrarNotificacion(err.message || 'Error de comunicación con el servidor central de pagos', 'error');
+                const msgError = err.name === 'AbortError'
+                    ? 'Tiempo de espera agotado (15s). Verifica tu conexión antes de reintentar (operación protegida contra duplicados).'
+                    : (err.message || 'Error de comunicación con el servidor central de pagos');
+                mostrarNotificacion(msgError, 'error');
                 setProcesandoRecarga(false);
             }
         }
     };
 
-    // Helper para pintar etiquetas de rol ordenadas en CIMCO-UI V9.3
     const renderBadgeRol = (rol, subrol) => {
         const val = (subrol || rol || '').toUpperCase();
         if (val.includes('DESPACHADOR')) return <span className="px-2 py-0.5 rounded text-[9px] font-black bg-amber-500/10 text-amber-400 border border-amber-500/20">DESPACHADOR TERMINAL</span>;
@@ -451,12 +485,12 @@ export const GestionBilleteras = () => {
 
     return (
         <div className="space-y-6 font-mono text-zinc-100 antialiased">
-            
+
             {/* NOTIFICACIÓN FLOTANTE */}
             {mensajeNotificacion && (
                 <div className={`fixed top-20 right-6 z-50 p-4 rounded-xl border backdrop-blur-md shadow-2xl flex items-center gap-3 text-xs font-bold animate-in slide-in-from-top-4 ${
-                    mensajeNotificacion.tipo === 'exito' 
-                        ? 'bg-emerald-950/80 border-emerald-500/30 text-emerald-300' 
+                    mensajeNotificacion.tipo === 'exito'
+                        ? 'bg-emerald-950/80 border-emerald-500/30 text-emerald-300'
                         : 'bg-red-950/80 border-red-500/30 text-red-300'
                 }`}>
                     {mensajeNotificacion.tipo === 'exito' ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
@@ -468,7 +502,7 @@ export const GestionBilleteras = () => {
             <div className="flex flex-col md:flex-row gap-4 items-center justify-between bg-[#121214]/80 p-4 rounded-2xl border border-white/5 backdrop-blur-md shadow-lg">
                 <div className="relative w-full md:w-96">
                     <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500" size={16} />
-                    <input 
+                    <input
                         type="text"
                         value={busqueda}
                         onChange={(e) => setBusqueda(e.target.value)}
@@ -483,7 +517,7 @@ export const GestionBilleteras = () => {
                         <p className="text-sm font-black text-cyan-400">{cuentasUnificadas.length} ACTORES</p>
                     </div>
 
-                    <button 
+                    <button
                         onClick={obtenerBovedasGlobales}
                         disabled={cargando}
                         className="p-2.5 bg-zinc-900 hover:bg-zinc-800 border border-white/10 rounded-xl text-zinc-300 hover:text-white transition-all active:scale-95 disabled:opacity-50"
@@ -496,7 +530,7 @@ export const GestionBilleteras = () => {
 
             {/* GRILLA PRINCIPAL Y CONSOLA DE RECARGA */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                
+
                 {/* GRILLA DE BÓVEDAS (2 COLUMNAS EN LG) */}
                 <div className="lg:col-span-2 backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-4 shadow-xl space-y-3">
                     <h3 className="text-xs font-black uppercase tracking-widest text-zinc-400 flex items-center gap-2 px-1">
@@ -523,12 +557,12 @@ export const GestionBilleteras = () => {
                                 const esSaldoCero = cuenta.saldo <= 0;
 
                                 return (
-                                    <div 
+                                    <div
                                         key={cuenta._reactKey}
                                         onClick={() => setCuentaSeleccionada(cuenta)}
                                         className={`p-4 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between gap-3 ${
-                                            esSeleccionado 
-                                                ? 'bg-cyan-500/10 border-cyan-500/50 shadow-[0_0_20px_rgba(34,211,238,0.1)] scale-[1.01]' 
+                                            esSeleccionado
+                                                ? 'bg-cyan-500/10 border-cyan-500/50 shadow-[0_0_20px_rgba(34,211,238,0.1)] scale-[1.01]'
                                                 : esSaldoCero
                                                 ? 'bg-red-950/20 border-red-500/30 hover:border-red-500/50 hover:bg-red-900/30'
                                                 : esSaldoBajo
@@ -565,10 +599,10 @@ export const GestionBilleteras = () => {
                                                     )}
                                                 </div>
                                                 <p className={`text-sm font-black ${
-                                                    esSaldoCero 
-                                                        ? 'text-red-400' 
-                                                        : esSaldoBajo 
-                                                        ? 'text-amber-400' 
+                                                    esSaldoCero
+                                                        ? 'text-red-400'
+                                                        : esSaldoBajo
+                                                        ? 'text-amber-400'
                                                         : 'text-emerald-400'
                                                 }`}>
                                                     ${(cuenta.saldo || 0).toLocaleString('es-CO')} <span className="text-[9px] text-zinc-500">COP</span>
@@ -576,8 +610,8 @@ export const GestionBilleteras = () => {
                                             </div>
 
                                             <button className={`p-2 rounded-lg text-xs font-bold transition-colors ${
-                                                esSeleccionado 
-                                                    ? 'bg-cyan-500 text-black' 
+                                                esSeleccionado
+                                                    ? 'bg-cyan-500 text-black'
                                                     : 'bg-white/5 text-zinc-400 hover:text-white hover:bg-white/10'
                                             }`}>
                                                 <ArrowUpRight size={14} />
@@ -665,7 +699,7 @@ export const GestionBilleteras = () => {
                                     </label>
                                     <div className="relative">
                                         <span className={`absolute left-3.5 top-1/2 -translate-y-1/2 font-bold ${tipoOperacion === 'DEBITO' ? 'text-red-400' : 'text-emerald-400'}`}>$</span>
-                                        <input 
+                                        <input
                                             type="text"
                                             value={montoRecarga}
                                             onChange={handleMontoChange}
@@ -694,10 +728,29 @@ export const GestionBilleteras = () => {
                                     ))}
                                 </div>
 
+                                {/* REFERENCIA / COMPROBANTE PARA AUDITORÍA CONTABLE */}
+                                <div className="space-y-1">
+                                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
+                                        Referencia / Comprobante (Opcional)
+                                    </label>
+                                    <input
+                                        type="text"
+                                        value={referenciaComprobante}
+                                        onChange={(e) => setReferenciaComprobante(e.target.value)}
+                                        placeholder="Ej: NEQUI-8492 / Efectivo caja"
+                                        disabled={procesandoRecarga}
+                                        maxLength={60}
+                                        className="w-full bg-zinc-950 border border-white/10 rounded-xl px-3.5 py-2 text-xs font-bold text-white placeholder-zinc-600 focus:outline-none focus:border-cyan-500/50 transition-colors"
+                                    />
+                                </div>
+
                                 <div className="pt-2 flex gap-2">
                                     <button
                                         type="button"
-                                        onClick={() => setCuentaSeleccionada(null)}
+                                        onClick={() => {
+                                            setCuentaSeleccionada(null);
+                                            setReferenciaComprobante('');
+                                        }}
                                         disabled={procesandoRecarga}
                                         className="w-1/3 py-2.5 rounded-xl border border-white/10 bg-zinc-900 text-zinc-400 hover:text-white text-xs font-bold uppercase transition-colors"
                                     >
