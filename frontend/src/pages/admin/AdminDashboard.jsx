@@ -1,15 +1,17 @@
-// Versión Arquitectura: V14.3 - Depuración de Importaciones Lazy Sin Uso y Optimización de Bundle
+// Versión Arquitectura: V15.0 - Sincronización Financiera Unificada ($131.000 COP) y Escucha Socket.io en Tiempo Real
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\admin\AdminDashboard.jsx
- * Misión: Asegurar que cualquier nueva sub-pestaña o consulta HTTP implemente un AbortController para prevenir fugas de memoria y cancelar peticiones pendientes ante cambios rápidos de vista.
+ * Misión: Consola gerencial principal con cálculo unificado de Capital Circulante multi-colección (usuarios + pasajeros + conductores),
+ *         sincronización instantánea vía Socket.io ante recargas en Billeteras y cancelación segura de peticiones con AbortController.
  * UI Standard: CIMCO-UI V9.3 Pure Glassmorphism.
  */
 
-import React, { useState, useEffect, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useCallback, useRef, Suspense, lazy } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { io } from 'socket.io-client';
 import { 
     ShieldAlert, Wallet, Map, UserCheck, QrCode, LayoutDashboard, LogOut, Activity, Users, KeyRound, Loader,
-    ShieldCheck, Building2, Receipt, RefreshCw
+    ShieldCheck, Building2, Receipt
 } from 'lucide-react';
 
 // 🚀 GOBERNANZA DE RUTAS: Hook de autenticación directo mediante alias absoluto
@@ -35,9 +37,40 @@ const TABS_CONFIG = [
     { id: 'billeteras', label: 'Billeteras', icon: Wallet, restricted: true },
 ];
 
+// 💰 RESOLUCIÓN CANÓNICA DE SALDO UNIFICADO (Compatible con usuarios, pasajeros y conductores)
+const resolverSaldoUnificado = (actor) => {
+    if (!actor || typeof actor !== 'object') return 0;
+    const candidatos = [
+        actor.saldoWallet,
+        actor.saldo,
+        actor.billetera?.saldo,
+        actor.wallet?.saldo,
+        actor.balance
+    ];
+    for (const val of candidatos) {
+        if (val !== undefined && val !== null && !Number.isNaN(Number(val))) {
+            return Number(val);
+        }
+    }
+    return 0;
+};
+
+// 🌐 RESOLUCIÓN UNIFICADA DE URL BASE DEL BACKEND (Sin localhost:3000 hardcodeado)
+const getApiBaseUrl = () => {
+    const envUrl = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL;
+    if (envUrl && typeof envUrl === 'string' && envUrl.trim().length > 0) {
+        return envUrl.trim().replace(/\/api\/?$/, '').replace(/\/$/, '');
+    }
+    if (typeof window !== 'undefined' && window.location.hostname === 'localhost') {
+        return 'http://localhost:8080';
+    }
+    return 'https://proyectoscimco-gap5.onrender.com';
+};
+
 const AdminDashboard = () => {
     const { user, logout } = useAuth();
     const [searchParams, setSearchParams] = useSearchParams();
+    const isMountedRef = useRef(true);
 
     // 🔐 GOBERNANZA DE SEGURIDAD: Niveles corporativos exigidos
     const tieneAccesoFinanciero = (user?.access_level ?? 0) >= 8 || user?.role === 'admin' || user?.role === 'ceo';
@@ -67,12 +100,12 @@ const AdminDashboard = () => {
         flotaOnline: 0,
         viajes: 3,
         comisiones: 0,
-        capitalCirculante: 80000,
-        credenciales: 5
+        capitalCirculante: 0,
+        credenciales: 2
     });
 
     // Helper para recuperar token JWT REST con guardas anti-undefined
-    const getAuthToken = async () => {
+    const getAuthToken = useCallback(async () => {
         let token = user?.token || localStorage.getItem('token') || localStorage.getItem('cimco_token');
         if (!token && auth?.currentUser) {
             try {
@@ -82,73 +115,141 @@ const AdminDashboard = () => {
             }
         }
         return token || '';
-    };
+    }, [user?.token]);
 
-    // 📡 CONSUMO DE MÉTRICAS CON ABORTCONTROLLER PARA CANCELACIÓN DE PETICIONES PENDIENTES
-    useEffect(() => {
-        const controller = new AbortController();
-        const signal = controller.signal;
+    // 📡 FUNCIÓN UNIFICADA DE SINCRONIZACIÓN DE MÉTRICAS (usuarios + pasajeros + conductores)
+    const cargarMetricasConsolidadas = useCallback(async (signal = null) => {
+        try {
+            const cleanBaseUrl = getApiBaseUrl();
+            const token = await getAuthToken();
 
-        const fetchMetrics = async () => {
-            try {
-                const rawBaseUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
-                const cleanBaseUrl = rawBaseUrl.replace(/\/api\/?$/, '').replace(/\/$/, '');
-                const token = await getAuthToken();
+            if (signal?.aborted) return;
 
-                if (signal.aborted) return;
+            const headers = {
+                'Authorization': `Bearer ${token}`,
+                'Content-Type': 'application/json'
+            };
 
-                const [resUsers, resCapital] = await Promise.allSettled([
-                    fetch(`${cleanBaseUrl}/api/admin/usuarios`, {
-                        headers: { 'Authorization': `Bearer ${token}` },
-                        signal
-                    }),
-                    fetch(`${cleanBaseUrl}/api/conductores/metricas/capital-circulante`, {
-                        headers: { 'Authorization': `Bearer ${token}` },
-                        signal
-                    })
-                ]);
+            const [resUsers, resDirectorio, resCapital] = await Promise.allSettled([
+                fetch(`${cleanBaseUrl}/api/admin/usuarios`, { headers, signal }),
+                fetch(`${cleanBaseUrl}/api/usuarios/directorio-global`, { headers, signal }),
+                fetch(`${cleanBaseUrl}/api/conductores/metricas/capital-circulante`, { headers, signal })
+            ]);
 
-                if (signal.aborted) return;
+            if (signal?.aborted || !isMountedRef.current) return;
 
-                let totalUsers = metrics.usuarios;
-                let totalCreds = metrics.credenciales;
-                let capitalVal = metrics.capitalCirculante;
+            let totalUsers = null;
+            let totalCreds = null;
+            let capitalUnificado = null;
 
-                if (resUsers.status === 'fulfilled' && resUsers.value?.ok) {
-                    const dataUsers = await resUsers.value.json();
-                    const list = Array.isArray(dataUsers) ? dataUsers : (dataUsers?.data || []);
+            // 1. Conteo de usuarios base y credenciales administrativas
+            if (resUsers.status === 'fulfilled' && resUsers.value?.ok) {
+                const dataUsers = await resUsers.value.json();
+                const list = Array.isArray(dataUsers) ? dataUsers : (dataUsers?.data || dataUsers?.usuarios || []);
+                if (Array.isArray(list)) {
                     totalUsers = list.length;
-                    totalCreds = list.filter(u => ['admin', 'oficina', 'despachador', 'ceo'].includes(u?.role || u?.rol)).length || 5;
+                    const rolesCredenciales = ['admin', 'oficina', 'despachador', 'ceo', 'secretaria', 'auxiliar'];
+                    const filtrados = list.filter(u => rolesCredenciales.includes(String(u?.role || u?.rol || '').toLowerCase()));
+                    totalCreds = filtrados.length > 0 ? filtrados.length : 2;
                 }
-
-                if (resCapital.status === 'fulfilled' && resCapital.value?.ok) {
-                    const dataCap = await resCapital.value.json();
-                    capitalVal = dataCap?.capitalCirculante ?? dataCap?.total ?? 80000;
-                }
-
-                if (!signal.aborted) {
-                    setMetrics(prev => ({
-                        ...prev,
-                        usuarios: totalUsers,
-                        credenciales: totalCreds,
-                        capitalCirculante: capitalVal
-                    }));
-                }
-            } catch (err) {
-                if (err.name === 'AbortError') {
-                    // Petición cancelada por cambio de vista o desmontado, omitir log de error
-                    return;
-                }
-                console.error('❌ Error actualizando métricas del dashboard:', err);
             }
-        };
 
-        fetchMetrics();
+            // 2. Cálculo exacto de Capital Circulante desde el Directorio Global unificado (usuarios + pasajeros + conductores)
+            if (resDirectorio.status === 'fulfilled' && resDirectorio.value?.ok) {
+                const dataDir = await resDirectorio.value.json();
+                const actoresRaw = Array.isArray(dataDir)
+                    ? dataDir
+                    : (dataDir?.usuarios || dataDir?.data || dataDir?.directorio || []);
+
+                if (Array.isArray(actoresRaw) && actoresRaw.length > 0) {
+                    const mapaUnico = new Map();
+                    actoresRaw.forEach((actor) => {
+                        const key = String(actor?._id || actor?.id || actor?.uid || actor?.email || actor?.telefono || '');
+                        if (key && !mapaUnico.has(key)) {
+                            mapaUnico.set(key, actor);
+                        }
+                    });
+
+                    let sumaGlobal = 0;
+                    mapaUnico.forEach((actor) => {
+                        sumaGlobal += resolverSaldoUnificado(actor);
+                    });
+
+                    capitalUnificado = sumaGlobal;
+                } else if (typeof dataDir?.capitalCirculante === 'number') {
+                    capitalUnificado = dataDir.capitalCirculante;
+                }
+            }
+
+            // 3. Fallback al endpoint de métricas de conductores si directorio-global no respondió
+            if (capitalUnificado === null && resCapital.status === 'fulfilled' && resCapital.value?.ok) {
+                const dataCap = await resCapital.value.json();
+                capitalUnificado = Number(
+                    dataCap?.capitalCirculante ??
+                    dataCap?.totalCapital ??
+                    dataCap?.data?.totalCapital ??
+                    dataCap?.total ??
+                    0
+                );
+            }
+
+            if (!signal?.aborted && isMountedRef.current) {
+                setMetrics(prev => ({
+                    ...prev,
+                    ...(totalUsers !== null && { usuarios: totalUsers }),
+                    ...(totalCreds !== null && { credenciales: totalCreds }),
+                    ...(capitalUnificado !== null && { capitalCirculante: capitalUnificado })
+                }));
+            }
+        } catch (err) {
+            if (err.name === 'AbortError') return;
+            console.error('❌ Error actualizando métricas del dashboard:', err);
+        }
+    }, [getAuthToken]);
+
+    // 📡 CONSUMO DE MÉTRICAS CON ABORTCONTROLLER AL CAMBIAR DE PESTAÑA
+    useEffect(() => {
+        isMountedRef.current = true;
+        const controller = new AbortController();
+        cargarMetricasConsolidadas(controller.signal);
 
         return () => {
             controller.abort();
         };
-    }, [pestanaActiva]);
+    }, [pestanaActiva, cargarMetricasConsolidadas]);
+
+    // ⚡ ESCUCHA EN TIEMPO REAL (SOCKET.IO): Actualiza Capital Circulante al instante al recargar en Billeteras
+    useEffect(() => {
+        const cleanBaseUrl = getApiBaseUrl();
+        const socket = io(cleanBaseUrl, {
+            transports: ['websocket', 'polling'],
+            reconnectionAttempts: 5,
+            reconnectionDelay: 2000
+        });
+
+        const handleActualizacionFinanciera = () => {
+            if (isMountedRef.current) {
+                cargarMetricasConsolidadas();
+            }
+        };
+
+        socket.on('admin_saldo_usuario_actualizado', handleActualizacionFinanciera);
+        socket.on('saldo_actualizado', handleActualizacionFinanciera);
+        socket.on('admin_capital_actualizado', handleActualizacionFinanciera);
+
+        return () => {
+            socket.off('admin_saldo_usuario_actualizado', handleActualizacionFinanciera);
+            socket.off('saldo_actualizado', handleActualizacionFinanciera);
+            socket.off('admin_capital_actualizado', handleActualizacionFinanciera);
+            socket.disconnect();
+        };
+    }, [cargarMetricasConsolidadas]);
+
+    useEffect(() => {
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
 
     // Cambiar pestaña activa y sincronizar querystring
     const cambiarPestana = (tabId) => {
@@ -304,13 +405,13 @@ const AdminDashboard = () => {
 
                                 <div className="backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-4 shadow-xl">
                                     <span className="text-[9px] text-amber-400 uppercase font-bold block mb-1">Comisiones</span>
-                                    <p className="text-xl font-black text-amber-400">${metrics.comisiones}</p>
+                                    <p className="text-xl font-black text-amber-400">${metrics.comisiones.toLocaleString('es-CO')}</p>
                                     <span className="text-[9px] text-zinc-600 uppercase">Retención 10%</span>
                                 </div>
 
                                 <div className="backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-4 shadow-xl">
                                     <span className="text-[9px] text-cyan-400 uppercase font-bold block mb-1">Capital Circ.</span>
-                                    <p className="text-xl font-black text-cyan-400">${metrics.capitalCirculante.toLocaleString()}</p>
+                                    <p className="text-xl font-black text-cyan-400">${metrics.capitalCirculante.toLocaleString('es-CO')}</p>
                                     <span className="text-[9px] text-zinc-600 uppercase">Saldos MongoDB</span>
                                 </div>
 

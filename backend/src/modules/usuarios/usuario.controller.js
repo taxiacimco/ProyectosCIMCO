@@ -1,10 +1,10 @@
-// Versión Arquitectura: V20.08 - Simplificación de directorio de usuarios con lectura directa de saldos sincronizados
+// Versión Arquitectura: V21.0 - Exposición de Capital Circulante y Emisión Socket.io en Tiempo Real ante Ajustes de Saldo
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\usuarios\usuario.controller.js
  * Misión: Controlador unificado de usuarios (Admin, Despachador, Pasajero, Staff) desacoplado mediante servicios y repositorios (SRP).
  * Preserva la deduplicación del directorio global, inyección sincrónica de UID, trazabilidad de transacciones,
- * operaciones de billetera polimórfica, evaluación automática de estado operativo según saldo y validación rigurosa de
- * jerarquía administrativa para mitigar auto-elevación de permisos o mutación no autorizada de roles y estados.
+ * operaciones de billetera polimórfica, evaluación automática de estado operativo según saldo, emisión Socket.io en vivo
+ * y validación rigurosa de jerarquía administrativa para mitigar auto-elevación de permisos.
  */
 
 import usuarioService from './usuario.service.js';
@@ -12,6 +12,26 @@ import Usuario from '../../models/Usuario.js';
 
 // Roles operativos sujetos al umbral mínimo de saldo ($2.000 COP)
 const ROLES_OPERATIVOS = ['Mototaxi', 'Motoparrillero', 'Motocarga', 'Despachador', 'Conductor', 'mototaxi', 'motoparrillero', 'motocarga', 'despachador', 'conductor'];
+
+/**
+ * Auxiliar interno para resolver saldo canónico desde campos planos o anidados.
+ */
+const resolverSaldoCanónico = (doc) => {
+    if (!doc || typeof doc !== 'object') return 0;
+    const candidatos = [
+        doc.saldoWallet,
+        doc.saldo,
+        doc.billetera?.saldo,
+        doc.wallet?.saldo,
+        doc.balance
+    ];
+    for (const val of candidatos) {
+        if (val !== undefined && val !== null && !Number.isNaN(Number(val))) {
+            return Number(val);
+        }
+    }
+    return 0;
+};
 
 /**
  * Auxiliar interno para consolidar unívocamente el identificador de usuario objetivo
@@ -37,6 +57,45 @@ const extraerTargetId = (req, campoEspecificoBody = null) => {
         user.uid ||
         null
     );
+};
+
+/**
+ * Auxiliar interno para emitir eventos Socket.io en tiempo real tras mutaciones de saldo
+ * para mantener sincronizados Consola, Directorio, Billeteras y Operadores.
+ */
+const emitirActualizacionSaldoSocket = async (req, { targetId, usuario, saldoAnterior, nuevoSaldo, origenDB }) => {
+    try {
+        const io = req?.app?.get('io');
+        if (!io) return;
+
+        const { capitalCirculante } = await usuarioService.calcularCapitalCirculante();
+        const idFinal = usuario?._id?.toString() || usuario?.uid || String(targetId);
+
+        const payload = {
+            usuarioId: idFinal,
+            _id: idFinal,
+            uid: usuario?.uid || idFinal,
+            nombre: usuario?.nombre || 'Usuario CIMCO',
+            rol: usuario?.rol || usuario?.role || 'USUARIO',
+            origenDB: origenDB || usuario?.origenDB || 'usuarios',
+            saldoAnterior: Number(saldoAnterior ?? 0),
+            nuevoSaldo: Number(nuevoSaldo ?? 0),
+            saldoWallet: Number(nuevoSaldo ?? 0),
+            saldo: Number(nuevoSaldo ?? 0),
+            estadoOperativo: usuario?.estadoOperativo,
+            capitalCirculante,
+            timestamp: new Date().toISOString()
+        };
+
+        io.emit('admin_saldo_usuario_actualizado', payload);
+        io.emit('saldo_actualizado', payload);
+        io.emit('admin_capital_actualizado', {
+            capitalCirculante,
+            timestamp: payload.timestamp
+        });
+    } catch (socketErr) {
+        console.warn('⚠️ [CIMCO-SOCKET-EMIT] No se pudo emitir evento de actualización de saldo:', socketErr.message);
+    }
 };
 
 /**
@@ -87,29 +146,36 @@ const evaluarEstadoOperativoPorSaldo = async (usuario, nuevoSaldo) => {
 
 /**
  * 📊 Obtener directorio de usuarios con proyección directa de saldos sincronizados (Admin / CEO)
- * Elimina la tubería $lookup duplicada a billeteras para consumir saldoWallet/saldo directamente del esquema.
+ * Contempla saldoWallet, saldo y billetera.saldo directamente del esquema.
  */
 export const obtenerDirectorioUsuarios = async (req, res, next) => {
     try {
         const usuarios = await Usuario.find(
             {},
-            'nombre telefono email rol estadoOperativo saldoWallet saldo'
+            'nombre telefono email rol estadoOperativo saldoWallet saldo billetera'
         ).lean();
 
-        const usuariosFormateados = (usuarios || []).map(u => ({
-            _id: u._id,
-            nombre: u.nombre,
-            telefono: u.telefono,
-            email: u.email,
-            rol: u.rol,
-            estadoOperativo: u.estadoOperativo,
-            saldoWallet: u.saldoWallet ?? u.saldo ?? 0
-        }));
+        const usuariosFormateados = (usuarios || []).map(u => {
+            const saldoNormalizado = resolverSaldoCanónico(u);
+            return {
+                _id: u._id,
+                nombre: u.nombre,
+                telefono: u.telefono,
+                email: u.email,
+                rol: u.rol,
+                estadoOperativo: u.estadoOperativo,
+                saldoWallet: saldoNormalizado,
+                saldo: saldoNormalizado
+            };
+        });
+
+        const capitalCirculante = usuariosFormateados.reduce((acc, u) => acc + u.saldoWallet, 0);
 
         return res.status(200).json({
             success: true,
             status: 'OK',
             total: usuariosFormateados.length,
+            capitalCirculante,
             data: usuariosFormateados,
             usuarios: usuariosFormateados
         });
@@ -122,15 +188,17 @@ export const obtenerDirectorioUsuarios = async (req, res, next) => {
 
 /**
  * 🌐 Directorio Global Centralizado y Anti-Duplicados
- * Retorna todos los actores del sistema unificados y limpios por ID/Email/Teléfono
+ * Retorna todos los actores del sistema unificados (usuarios + pasajeros + conductores) y el capitalCirculante exacto.
  */
 export const obtenerDirectorioGlobal = async (req, res, next) => {
     try {
         const listaLimpia = await usuarioService.obtenerDirectorioGlobal();
+        const capitalCirculante = listaLimpia.reduce((acc, u) => acc + resolverSaldoCanónico(u), 0);
 
         return res.status(200).json({
             success: true,
             total: listaLimpia.length,
+            capitalCirculante,
             usuarios: listaLimpia,
             data: listaLimpia
         });
@@ -400,7 +468,7 @@ export const obtenerSaldoDespachador = async (req, res, next) => {
             return res.status(404).json({ success: false, message: 'Despachador no encontrado.' });
         }
 
-        const saldoFinal = usuario.saldoWallet ?? usuario.saldo ?? 0;
+        const saldoFinal = resolverSaldoCanónico(usuario);
 
         return res.status(200).json({
             success: true,
@@ -414,7 +482,7 @@ export const obtenerSaldoDespachador = async (req, res, next) => {
 };
 
 /**
- * 💳 Recargar saldo a Despachador con incremento atómico ($inc) y auditoría en Firestore
+ * 💳 Recargar saldo a Despachador con incremento atómico y auditoría en Firestore + Socket.io
  */
 export const recargarSaldoDespachador = async (req, res, next) => {
     try {
@@ -439,10 +507,18 @@ export const recargarSaldoDespachador = async (req, res, next) => {
             return res.status(404).json({ success: false, message: "Despachador no encontrado o rol no válido." });
         }
 
-        // Evaluar y actualizar estado operativo según saldo resultante
-        if (resultado.usuario) {
-            await evaluarEstadoOperativoPorSaldo(resultado.usuario, resultado.saldoNuevo);
+        let usuarioProcesado = resultado.usuario;
+        if (usuarioProcesado) {
+            usuarioProcesado = await evaluarEstadoOperativoPorSaldo(usuarioProcesado, resultado.saldoNuevo);
         }
+
+        await emitirActualizacionSaldoSocket(req, {
+            targetId,
+            usuario: usuarioProcesado,
+            saldoAnterior: resultado.saldoNuevo - montoNum,
+            nuevoSaldo: resultado.saldoNuevo,
+            origenDB: 'usuarios'
+        });
 
         return res.status(200).json({
             success: true,
@@ -457,7 +533,7 @@ export const recargarSaldoDespachador = async (req, res, next) => {
 };
 
 /**
- * 💳 AJUSTE TRANSACCIONAL DE BILLETERA (Búsqueda Polimórfica Multi-Colección)
+ * 💳 AJUSTE TRANSACCIONAL DE BILLETERA (Búsqueda Polimórfica Multi-Colección + Socket.io)
  */
 export const ajustarSaldoBilletera = async (req, res, next) => {
     try {
@@ -496,6 +572,14 @@ export const ajustarSaldoBilletera = async (req, res, next) => {
             usuarioProcesado = await evaluarEstadoOperativoPorSaldo(usuarioProcesado, resultado.nuevoSaldo);
         }
 
+        await emitirActualizacionSaldoSocket(req, {
+            targetId,
+            usuario: usuarioProcesado || resultado.usuario,
+            saldoAnterior: resultado.saldoActual,
+            nuevoSaldo: resultado.nuevoSaldo,
+            origenDB: resultado.origenDB
+        });
+
         return res.status(200).json({
             success: true,
             message: "Ajuste de billetera procesado con éxito.",
@@ -511,7 +595,7 @@ export const ajustarSaldoBilletera = async (req, res, next) => {
 
 /**
  * 💰 Ajuste Manual de Saldo (Abono / Débito - CEO)
- * Permite abonar saldo o realizar devoluciones/débitos a cualquier usuario mediante actualización atómica $inc de Mongoose.
+ * Permite abonar saldo o realizar devoluciones/débitos a cualquier actor en las 3 colecciones y emite actualización por Socket.io.
  */
 export const recargarSaldo = async (req, res, next) => {
     try {
@@ -537,9 +621,19 @@ export const recargarSaldo = async (req, res, next) => {
 
         // Obtener usuario actualizado y evaluar estado operativo por saldo
         const usuarioActual = await usuarioService.obtenerUsuarioPorId(targetId);
-        if (usuarioActual) {
-            await evaluarEstadoOperativoPorSaldo(usuarioActual, resultado.saldoNuevo);
+        let usuarioProcesado = usuarioActual || resultado.usuario;
+        if (usuarioProcesado) {
+            usuarioProcesado = await evaluarEstadoOperativoPorSaldo(usuarioProcesado, resultado.saldoNuevo);
         }
+
+        const deltaAplicado = tipoOperacion === 'DEBITO' ? -Math.abs(montoNumerico) : Math.abs(montoNumerico);
+        await emitirActualizacionSaldoSocket(req, {
+            targetId,
+            usuario: usuarioProcesado,
+            saldoAnterior: resultado.saldoNuevo - deltaAplicado,
+            nuevoSaldo: resultado.saldoNuevo,
+            origenDB: resultado.origenDB
+        });
 
         return res.status(200).json({
             success: true,

@@ -1,4 +1,4 @@
-// Versión Arquitectura: V20.08 - Refactorización de directorio global mediante consulta directa Usuario.find().lean()
+// Versión Arquitectura: V21.0 - Consolidación Multi-Colección (usuarios + pasajeros + conductores) y Sincronización Triple de Saldos
 // Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\usuarios\usuario.service.js
 
 import mongoose from 'mongoose';
@@ -7,7 +7,7 @@ import mongoose from 'mongoose';
  * Roles operativos sujetos a la regla de negocio de saldo mínimo ($2.000 COP)
  */
 const ROLES_OPERATIVOS = [
-    'Mototaxi', 'Motoparrillero', 'Motocarga', 'Despachador', 'Conductor', 
+    'Mototaxi', 'Motoparrillero', 'Motocarga', 'Despachador', 'Conductor',
     'mototaxi', 'motoparrillero', 'motocarga', 'despachador', 'conductor'
 ];
 
@@ -19,37 +19,80 @@ const UMBRAL_MINIMO_OPERATIVO = 2000;
  */
 const buildTargetQuery = (targetId) => {
     if (!targetId) return { _id: null, uid: null };
-    const isObjectId = mongoose.Types.ObjectId.isValid(targetId);
-    return {
-        $or: [
-            { _id: isObjectId ? targetId : null },
-            { uid: targetId }
-        ]
-    };
+    const idStr = String(targetId).trim();
+    const isObjectId = mongoose.Types.ObjectId.isValid(idStr);
+    const condiciones = [{ uid: idStr }];
+    if (isObjectId) {
+        condiciones.unshift({ _id: new mongoose.Types.ObjectId(idStr) });
+    }
+    return { $or: condiciones };
 };
 
 /**
- * Obtención dinámica del modelo de Usuario para evitar fallos de importación por rutas relativas.
- * Busca primero en los modelos registrados de Mongoose ('Usuario' / 'User') y cae en fallback seguro.
+ * Resolución canónica de saldo compatible con campos planos y anidados.
  */
-const getUsuarioModel = () => {
-    if (mongoose.models.Usuario) return mongoose.models.Usuario;
-    if (mongoose.models.User) return mongoose.models.User;
-    
-    // Schema por defecto si no ha sido registrado en Mongoose previamente
-    const usuarioSchema = new mongoose.Schema({}, { strict: false, timestamps: true });
-    return mongoose.model('Usuario', usuarioSchema, 'usuarios');
+const resolverSaldoUnificado = (doc) => {
+    if (!doc || typeof doc !== 'object') return 0;
+    const candidatos = [
+        doc.saldoWallet,
+        doc.saldo,
+        doc.billetera?.saldo,
+        doc.wallet?.saldo,
+        doc.balance
+    ];
+    for (const val of candidatos) {
+        if (val !== undefined && val !== null && !Number.isNaN(Number(val))) {
+            return Number(val);
+        }
+    }
+    return 0;
 };
+
+/**
+ * Obtención dinámica segura de modelos de Mongoose ('Usuario', 'Pasajero', 'Conductor').
+ */
+const getDynamicModel = (modelNames, collectionName) => {
+    for (const name of modelNames) {
+        if (mongoose.models[name]) return mongoose.models[name];
+    }
+    const genericSchema = new mongoose.Schema({}, { strict: false, timestamps: true });
+    return mongoose.model(modelNames[0], genericSchema, collectionName);
+};
+
+const getUsuarioModel = () => getDynamicModel(['Usuario', 'User'], 'usuarios');
+const getPasajeroModel = () => getDynamicModel(['Pasajero', 'Passenger'], 'pasajeros');
+const getConductorModel = () => getDynamicModel(['Conductor', 'Driver'], 'conductores');
 
 export class UsuarioService {
 
     /**
-     * Auxiliar interno para replicar de forma consistente cambios de rol, estado, datos de perfil
-     * y disponibilidad desde MongoDB hacia la colección de 'usuarios' en Firebase Firestore.
+     * Búsqueda polimórfica en las 3 colecciones del ecosistema (usuarios -> pasajeros -> conductores).
      */
-    async _sincronizarFirestore(docUsuario, cambios = {}) {
-        if (!docUsuario) return;
-        const uidTarget = docUsuario.uid || docUsuario._id?.toString();
+    async _buscarActorPolimorfico(targetId) {
+        if (!targetId) return null;
+        const query = buildTargetQuery(targetId);
+
+        const Usuario = getUsuarioModel();
+        let doc = await Usuario.findOne(query);
+        if (doc) return { doc, origenDB: 'usuarios', modelo: Usuario };
+
+        const Pasajero = getPasajeroModel();
+        doc = await Pasajero.findOne(query);
+        if (doc) return { doc, origenDB: 'pasajeros', modelo: Pasajero };
+
+        const Conductor = getConductorModel();
+        doc = await Conductor.findOne(query);
+        if (doc) return { doc, origenDB: 'conductores', modelo: Conductor };
+
+        return null;
+    }
+
+    /**
+     * Replicación consistente hacia Firebase Firestore (colección de origen y espejo en 'billeteras').
+     */
+    async _sincronizarFirestore(docActor, cambios = {}, coleccionOrigen = 'usuarios') {
+        if (!docActor) return;
+        const uidTarget = docActor.uid || docActor._id?.toString();
         if (!uidTarget) return;
 
         try {
@@ -58,19 +101,20 @@ export class UsuarioService {
                 const firebaseModule = await import('../../config/firebase.js');
                 db = firebaseModule.db || firebaseModule.default;
             } catch (importErr) {
-                // Fallback silencioso si no existe el módulo o no está inicializado en el entorno
+                // Fallback silencioso si no existe o no está inicializado en el entorno
             }
 
             if (!db) return;
 
             const payloadFirestore = {};
             const camposReplicables = [
-                'rol', 'role', 'estado', 'estadoOperativo', 'isActive', 
-                'disponible', 'nombre', 'telefono', 'email', 'terminal_id', 'codigoDespachador'
+                'rol', 'role', 'subrol', 'estado', 'estadoOperativo', 'isActive',
+                'disponible', 'nombre', 'telefono', 'email', 'terminal_id',
+                'codigoDespachador', 'saldoWallet', 'saldo'
             ];
 
             camposReplicables.forEach(campo => {
-                const valor = cambios[campo] !== undefined ? cambios[campo] : docUsuario[campo];
+                const valor = cambios[campo] !== undefined ? cambios[campo] : docActor[campo];
                 if (valor !== undefined) {
                     if (campo === 'role') payloadFirestore.rol = valor;
                     else payloadFirestore[campo] = valor;
@@ -79,84 +123,156 @@ export class UsuarioService {
 
             if (Object.keys(payloadFirestore).length > 0) {
                 payloadFirestore.updatedAt = new Date().toISOString();
-                await db.collection('usuarios').doc(uidTarget).set(payloadFirestore, { merge: true });
+                await db.collection(coleccionOrigen).doc(uidTarget).set(payloadFirestore, { merge: true });
+
+                // Si hubo mutación financiera, mantener también el espejo en 'billeteras'
+                if (payloadFirestore.saldoWallet !== undefined || payloadFirestore.saldo !== undefined) {
+                    const saldoSync = payloadFirestore.saldoWallet ?? payloadFirestore.saldo ?? 0;
+                    await db.collection('billeteras').doc(uidTarget).set({
+                        usuarioId: uidTarget,
+                        nombre: docActor.nombre || 'Usuario CIMCO',
+                        rol: docActor.rol || docActor.role || 'USUARIO',
+                        origenDB: coleccionOrigen,
+                        saldo: saldoSync,
+                        saldoWallet: saldoSync,
+                        updatedAt: payloadFirestore.updatedAt
+                    }, { merge: true });
+                }
             }
         } catch (error) {
-            console.error(`⚠️ [CIMCO-FIRESTORE-SYNC] Error sincronizando usuario ${uidTarget} en Firestore:`, error);
+            console.error(`⚠️ [CIMCO-FIRESTORE-SYNC] Error sincronizando ${coleccionOrigen}/${uidTarget} en Firestore:`, error);
         }
     }
 
     /**
-     * Auxiliar interno para evaluar y actualizar la disponibilidad del usuario/conductor según su saldo resultante.
+     * Evalúa y actualiza la disponibilidad del usuario/conductor según su saldo resultante.
      * Regla: Saldo < 2.000 COP => estadoOperativo = 'NO_DISPONIBLE', isActive = false
      *        Saldo >= 2.000 COP => estadoOperativo = 'DISPONIBLE', isActive = true
      */
-    async _sincronizarEstadoPorSaldo(docUsuario) {
-        if (!docUsuario) return docUsuario;
+    async _sincronizarEstadoPorSaldo(docActor, origenDB = 'usuarios') {
+        if (!docActor) return docActor;
 
-        const rolNormalizado = docUsuario.rol || docUsuario.role || '';
-        const esRolOperativo = ROLES_OPERATIVOS.some(r => r.toLowerCase() === rolNormalizado.toLowerCase());
+        const rolNormalizado = docActor.rol || docActor.role || (origenDB === 'conductores' ? 'CONDUCTOR' : '');
+        const esRolOperativo = origenDB === 'conductores' || ROLES_OPERATIVOS.some(r => r.toLowerCase() === rolNormalizado.toLowerCase());
 
-        // Si no es un rol operativo (ej. Pasajero, Admin central), no alteramos disponibilidad por saldo
+        const saldoActual = resolverSaldoUnificado(docActor);
+
         if (!esRolOperativo) {
-            return docUsuario;
+            if (typeof docActor.save === 'function') {
+                await docActor.save();
+            }
+            await this._sincronizarFirestore(docActor, {
+                saldoWallet: saldoActual,
+                saldo: saldoActual
+            }, origenDB);
+            return docActor;
         }
 
-        const saldoActual = docUsuario.saldoWallet ?? docUsuario.saldo ?? 0;
         const estaHabilitado = saldoActual >= UMBRAL_MINIMO_OPERATIVO;
         const nuevoEstadoOperativo = estaHabilitado ? 'DISPONIBLE' : 'NO_DISPONIBLE';
 
-        docUsuario.estadoOperativo = nuevoEstadoOperativo;
-        docUsuario.isActive = estaHabilitado;
+        docActor.estadoOperativo = nuevoEstadoOperativo;
+        docActor.isActive = estaHabilitado;
+        docActor.disponible = estaHabilitado;
 
-        // Mantener sincronía de estado general si no está inactivo por causa administrativa previa
-        if (docUsuario.estado !== 'INACTIVO') {
-            docUsuario.estado = estaHabilitado ? 'ACTIVO' : 'BLOQUEADO';
+        if (docActor.estado !== 'INACTIVO' && docActor.estado !== 'SUSPENDIDO') {
+            docActor.estado = estaHabilitado ? 'ACTIVO' : 'BLOQUEADO';
         }
 
-        let usuarioGuardado;
-        if (typeof docUsuario.save === 'function') {
-            usuarioGuardado = await docUsuario.save();
+        let actorGuardado;
+        if (typeof docActor.save === 'function') {
+            actorGuardado = await docActor.save();
         } else {
-            const Usuario = getUsuarioModel();
-            usuarioGuardado = await Usuario.findByIdAndUpdate(
-                docUsuario._id,
-                { 
-                    $set: { 
+            const Modelo = origenDB === 'conductores'
+                ? getConductorModel()
+                : (origenDB === 'pasajeros' ? getPasajeroModel() : getUsuarioModel());
+
+            actorGuardado = await Modelo.findByIdAndUpdate(
+                docActor._id,
+                {
+                    $set: {
+                        saldoWallet: saldoActual,
+                        saldo: saldoActual,
+                        'billetera.saldo': saldoActual,
                         estadoOperativo: nuevoEstadoOperativo,
                         isActive: estaHabilitado,
-                        ...(docUsuario.estado !== 'INACTIVO' && { estado: estaHabilitado ? 'ACTIVO' : 'BLOQUEADO' })
-                    } 
+                        disponible: estaHabilitado,
+                        ...(docActor.estado !== 'INACTIVO' && docActor.estado !== 'SUSPENDIDO' && {
+                            estado: estaHabilitado ? 'ACTIVO' : 'BLOQUEADO'
+                        })
+                    }
                 },
                 { new: true }
             );
         }
 
-        if (usuarioGuardado) {
-            await this._sincronizarFirestore(usuarioGuardado, {
+        if (actorGuardado) {
+            await this._sincronizarFirestore(actorGuardado, {
+                saldoWallet: saldoActual,
+                saldo: saldoActual,
                 estadoOperativo: nuevoEstadoOperativo,
                 isActive: estaHabilitado,
-                estado: usuarioGuardado.estado
-            });
+                disponible: estaHabilitado,
+                estado: actorGuardado.estado
+            }, origenDB);
         }
 
-        return usuarioGuardado || docUsuario;
+        return actorGuardado || docActor;
     }
 
+    /**
+     * 🌐 Directorio Global Consolidado Multi-Colección (usuarios + pasajeros + conductores)
+     */
     async obtenerDirectorioGlobal() {
         const Usuario = getUsuarioModel();
-        
-        // Consulta directa a la colección de usuarios optimizada para reducir latencia sin $lookup redundante
-        const usuariosMongo = await Usuario.find().lean();
-        
+        const Pasajero = getPasajeroModel();
+        const Conductor = getConductorModel();
+
+        const [usuariosMongo, pasajerosMongo, conductoresMongo] = await Promise.all([
+            Usuario.find().lean(),
+            Pasajero.find().lean(),
+            Conductor.find().lean()
+        ]);
+
         const mapaUnico = new Map();
-        for (const u of usuariosMongo) {
-            const key = u.email || u.telefono || u.uid || u._id?.toString();
-            if (key && !mapaUnico.has(key)) {
-                mapaUnico.set(key, u);
-            }
-        }
+
+        const registrarActor = (doc, origenDB, rolFallback) => {
+            if (!doc) return;
+            const idStr = doc._id?.toString() || doc.uid || '';
+            const key = idStr || doc.email || doc.telefono;
+            if (!key || mapaUnico.has(key)) return;
+
+            const saldoNormalizado = resolverSaldoUnificado(doc);
+            const rolDetectado = (doc.rol || doc.role || rolFallback || 'PASAJERO').toUpperCase();
+
+            mapaUnico.set(key, {
+                ...doc,
+                _id: doc._id,
+                rol: rolDetectado,
+                subrol: doc.subrol || doc.tipoVehiculo || doc.categoria || (rolDetectado === 'CONDUCTOR' ? 'MOTOTAXI' : rolDetectado),
+                saldoWallet: saldoNormalizado,
+                saldo: saldoNormalizado,
+                origenDB
+            });
+        };
+
+        for (const u of usuariosMongo) registrarActor(u, 'usuarios', 'PASAJERO');
+        for (const p of pasajerosMongo) registrarActor(p, 'pasajeros', 'PASAJERO');
+        for (const c of conductoresMongo) registrarActor(c, 'conductores', 'CONDUCTOR');
+
         return Array.from(mapaUnico.values());
+    }
+
+    /**
+     * 💰 Calcula el Capital Circulante Global exacto de toda la plataforma en MongoDB Atlas.
+     */
+    async calcularCapitalCirculante() {
+        const directorio = await this.obtenerDirectorioGlobal();
+        const capitalCirculante = directorio.reduce((acc, actor) => acc + resolverSaldoUnificado(actor), 0);
+        return {
+            capitalCirculante,
+            totalActores: directorio.length
+        };
     }
 
     async obtenerUsuarios(rol) {
@@ -196,7 +312,7 @@ export class UsuarioService {
 
         await this.validarRegistroUnico(datos);
 
-        const saldoInicial = datos.saldoWallet ?? datos.saldo ?? 0;
+        const saldoInicial = Number(datos.saldoWallet ?? datos.saldo ?? 0) || 0;
         const rolNormalizado = datos.rol || datos.role || '';
         const esRolOperativo = ROLES_OPERATIVOS.some(r => r.toLowerCase() === rolNormalizado.toLowerCase());
         const estaHabilitado = !esRolOperativo || saldoInicial >= UMBRAL_MINIMO_OPERATIVO;
@@ -206,29 +322,44 @@ export class UsuarioService {
             email: mailTarget,
             saldoWallet: saldoInicial,
             saldo: saldoInicial,
+            billetera: { ...(datos.billetera || {}), saldo: saldoInicial },
             estadoOperativo: datos.estadoOperativo || (estaHabilitado ? 'DISPONIBLE' : 'NO_DISPONIBLE'),
             isActive: datos.isActive ?? estaHabilitado
         });
 
         const usuarioCreado = await nuevoUsuario.save();
-        await this._sincronizarFirestore(usuarioCreado, datos);
+        await this._sincronizarFirestore(usuarioCreado, { ...datos, saldoWallet: saldoInicial, saldo: saldoInicial }, 'usuarios');
         return usuarioCreado;
     }
 
     async obtenerUsuarioPorId(targetId) {
-        const Usuario = getUsuarioModel();
-        return await Usuario.findOne(buildTargetQuery(targetId)).lean();
+        const encontrado = await this._buscarActorPolimorfico(targetId);
+        if (!encontrado) return null;
+        const obj = typeof encontrado.doc.toObject === 'function' ? encontrado.doc.toObject() : encontrado.doc;
+        const saldoSync = resolverSaldoUnificado(obj);
+        return {
+            ...obj,
+            saldoWallet: saldoSync,
+            saldo: saldoSync,
+            origenDB: encontrado.origenDB
+        };
     }
 
     async actualizarUsuario(targetId, datos) {
-        const Usuario = getUsuarioModel();
-        
-        // Si se incluye modificación de saldo en los datos de actualización, evaluar estados
+        const encontrado = await this._buscarActorPolimorfico(targetId);
+        if (!encontrado) return null;
+
+        const { doc, origenDB, modelo } = encontrado;
+
         if (datos.saldoWallet !== undefined || datos.saldo !== undefined) {
-            const saldoEvaluado = datos.saldoWallet ?? datos.saldo;
-            const rolNormalizado = datos.rol || datos.role || '';
-            const esRolOperativo = ROLES_OPERATIVOS.some(r => r.toLowerCase() === rolNormalizado.toLowerCase());
-            
+            const saldoEvaluado = Number(datos.saldoWallet ?? datos.saldo) || 0;
+            datos.saldoWallet = saldoEvaluado;
+            datos.saldo = saldoEvaluado;
+            datos['billetera.saldo'] = saldoEvaluado;
+
+            const rolNormalizado = datos.rol || datos.role || doc.rol || doc.role || '';
+            const esRolOperativo = origenDB === 'conductores' || ROLES_OPERATIVOS.some(r => r.toLowerCase() === rolNormalizado.toLowerCase());
+
             if (esRolOperativo) {
                 const estaHabilitado = saldoEvaluado >= UMBRAL_MINIMO_OPERATIVO;
                 datos.estadoOperativo = estaHabilitado ? 'DISPONIBLE' : 'NO_DISPONIBLE';
@@ -236,22 +367,23 @@ export class UsuarioService {
             }
         }
 
-        const usuarioActualizado = await Usuario.findOneAndUpdate(
-            buildTargetQuery(targetId),
+        const actorActualizado = await modelo.findByIdAndUpdate(
+            doc._id,
             { $set: datos },
-            { new: true, runValidators: true }
+            { new: true, runValidators: false }
         );
 
-        if (usuarioActualizado) {
-            await this._sincronizarFirestore(usuarioActualizado, datos);
+        if (actorActualizado) {
+            await this._sincronizarFirestore(actorActualizado, datos, origenDB);
         }
 
-        return usuarioActualizado;
+        return actorActualizado;
     }
 
     async eliminarUsuario(targetId) {
-        const Usuario = getUsuarioModel();
-        return await Usuario.findOneAndDelete(buildTargetQuery(targetId));
+        const encontrado = await this._buscarActorPolimorfico(targetId);
+        if (!encontrado) return null;
+        return await encontrado.modelo.findByIdAndDelete(encontrado.doc._id);
     }
 
     async obtenerDespachadores() {
@@ -261,9 +393,9 @@ export class UsuarioService {
 
     async asignarTerminalDespachador({ targetId, terminal_id, codigoDespachador }) {
         const Usuario = getUsuarioModel();
-        const cambios = { 
-            terminal_id, 
-            ...(codigoDespachador && { codigoDespachador }) 
+        const cambios = {
+            terminal_id,
+            ...(codigoDespachador && { codigoDespachador })
         };
 
         const usuario = await Usuario.findOneAndUpdate(
@@ -273,104 +405,97 @@ export class UsuarioService {
         );
 
         if (usuario) {
-            await this._sincronizarFirestore(usuario, cambios);
+            await this._sincronizarFirestore(usuario, cambios, 'usuarios');
         }
 
         return usuario;
     }
 
     async obtenerSaldoDespachador(targetId) {
-        const Usuario = getUsuarioModel();
-        return await Usuario.findOne(buildTargetQuery(targetId))
-            .select('saldoWallet saldo nombre rol estadoOperativo isActive')
-            .lean();
+        return await this.obtenerUsuarioPorId(targetId);
     }
 
     async recargarSaldoDespachador({ targetId, montoNum }) {
-        const Usuario = getUsuarioModel();
-        let usuario = await Usuario.findOne(buildTargetQuery(targetId));
-
-        if (!usuario) return null;
-
-        usuario.saldoWallet = (usuario.saldoWallet || 0) + montoNum;
-        usuario.saldo = (usuario.saldo || 0) + montoNum;
-
-        usuario = await this._sincronizarEstadoPorSaldo(usuario);
-
-        const saldoNuevo = usuario.saldoWallet ?? usuario.saldo ?? 0;
-
+        const resultado = await this.ajustarSaldoBilletera({
+            targetId,
+            montoNumerico: Math.abs(montoNum)
+        });
+        if (!resultado) return null;
         return {
-            saldoNuevo,
-            usuario
+            saldoNuevo: resultado.nuevoSaldo,
+            usuario: resultado.usuario
         };
     }
 
     async ajustarSaldoBilletera({ targetId, montoNumerico }) {
-        const Usuario = getUsuarioModel();
-        const targetQuery = buildTargetQuery(targetId);
-        let usuario = await Usuario.findOne(targetQuery);
-        let esColeccionConductor = false;
+        const encontrado = await this._buscarActorPolimorfico(targetId);
+        if (!encontrado) return null;
 
-        if (!usuario && mongoose.models.Conductor) {
-            usuario = await mongoose.models.Conductor.findOne(targetQuery);
-            esColeccionConductor = true;
-        }
-
-        if (!usuario) return null;
-
-        const saldoAnterior = usuario.saldoWallet ?? usuario.saldo ?? 0;
+        const { doc, origenDB, modelo } = encontrado;
+        const saldoAnterior = resolverSaldoUnificado(doc);
         const saldoCalculado = saldoAnterior + montoNumerico;
 
-        usuario.saldoWallet = saldoCalculado;
-        usuario.saldo = saldoCalculado;
+        const actorActualizado = await modelo.findByIdAndUpdate(
+            doc._id,
+            {
+                $set: {
+                    saldoWallet: saldoCalculado,
+                    saldo: saldoCalculado,
+                    'billetera.saldo': saldoCalculado
+                }
+            },
+            { new: true }
+        );
 
-        if (esColeccionConductor) {
-            const estaHabilitado = saldoCalculado >= UMBRAL_MINIMO_OPERATIVO;
-            usuario.estadoOperativo = estaHabilitado ? 'DISPONIBLE' : 'NO_DISPONIBLE';
-            usuario.isActive = estaHabilitado;
-            await usuario.save();
-            await this._sincronizarFirestore(usuario, {
-                estadoOperativo: usuario.estadoOperativo,
-                isActive: usuario.isActive
-            });
-        } else {
-            usuario = await this._sincronizarEstadoPorSaldo(usuario);
-        }
+        const actorSincronizado = await this._sincronizarEstadoPorSaldo(actorActualizado || doc, origenDB);
+        const nuevoSaldo = resolverSaldoUnificado(actorSincronizado);
 
-        const nuevoSaldo = usuario.saldoWallet ?? usuario.saldo ?? 0;
         return {
             saldoActual: saldoAnterior,
             nuevoSaldo,
-            usuario
+            origenDB,
+            usuario: actorSincronizado
         };
     }
 
     async recargarSaldo({ targetId, montoNumerico, tipoOperacion }) {
-        const Usuario = getUsuarioModel();
-        const delta = tipoOperacion === 'DEBITO' ? -Math.abs(montoNumerico) : Math.abs(montoNumerico);
-
-        const usuario = await Usuario.findOne(buildTargetQuery(targetId));
-        if (!usuario) {
-            const err = new Error("Usuario no encontrado.");
+        const encontrado = await this._buscarActorPolimorfico(targetId);
+        if (!encontrado) {
+            const err = new Error("Usuario no encontrado en ninguna colección del sistema.");
             err.code = 'USER_NOT_FOUND';
             throw err;
         }
 
-        const saldoActual = usuario.saldoWallet ?? usuario.saldo ?? 0;
+        const { doc, origenDB, modelo } = encontrado;
+        const saldoActual = resolverSaldoUnificado(doc);
+        const delta = tipoOperacion === 'DEBITO' ? -Math.abs(montoNumerico) : Math.abs(montoNumerico);
+
         if (tipoOperacion === 'DEBITO' && saldoActual < Math.abs(montoNumerico)) {
             const err = new Error("Saldo insuficiente para realizar el débito.");
             err.code = 'INSUFFICIENT_BALANCE';
             throw err;
         }
 
-        usuario.saldoWallet = (usuario.saldoWallet || 0) + delta;
-        usuario.saldo = (usuario.saldo || 0) + delta;
+        const saldoCalculado = saldoActual + delta;
 
-        const usuarioActualizado = await this._sincronizarEstadoPorSaldo(usuario);
+        const actorActualizado = await modelo.findByIdAndUpdate(
+            doc._id,
+            {
+                $set: {
+                    saldoWallet: saldoCalculado,
+                    saldo: saldoCalculado,
+                    'billetera.saldo': saldoCalculado
+                }
+            },
+            { new: true }
+        );
 
-        return { 
-            saldoNuevo: usuarioActualizado.saldoWallet ?? usuarioActualizado.saldo ?? 0,
-            usuario: usuarioActualizado
+        const actorSincronizado = await this._sincronizarEstadoPorSaldo(actorActualizado || doc, origenDB);
+
+        return {
+            saldoNuevo: resolverSaldoUnificado(actorSincronizado),
+            origenDB,
+            usuario: actorSincronizado
         };
     }
 }
