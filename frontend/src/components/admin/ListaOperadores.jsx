@@ -1,13 +1,15 @@
-// Versión Arquitectura: V16.3 - Optimización de Deduplicación en Memoria y Saneamiento Estructural UI
+// Versión Arquitectura: V16.4 - Unificación Canónica de Saldo y Sincronización Tiempo Real Socket.io
 /**
- * Ubicación: frontend\src\components\admin\ListaOperadores.jsx
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\components\admin\ListaOperadores.jsx
  * Misión: Renderizar la malla virtualizada de operadores recuperando registros desde la API central 
  *         con fallback de lectura reactiva a Firestore.
  * UI Standard: CIMCO-UI V9.3 Pure Glassmorphism.
- * Ajuste V16.3:
- *   1. Eliminación de evaluaciones redundantes de deduplicación mediante la memoización con `useMemo`.
- *   2. Reestructuración limpia y completa de la malla virtualizada y del modal de moderación con causa razonada.
- *   3. Preservación estricta de la regla de negocio de saldo mínimo ($2.000 COP) y blindaje anti-undefined.
+ * Ajuste V16.4:
+ *   1. Incorporación de resolverSaldoUnificado(u) contemplando billetera.saldo, saldoWallet, saldo y balance
+ *      para evitar falsos $0 y desbloquear correctamente el botón ACTIVAR al superar los $2.000 COP.
+ *   2. Suscripción reactiva al evento Socket.io 'admin_saldo_usuario_actualizado' para actualizar saldos
+ *      en la malla virtualizada y en el modal de moderación en tiempo real.
+ *   3. Preservación estricta de virtualización, memoización y moderación con causa razonada de V16.3.
  */
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
@@ -16,13 +18,38 @@ import { collection, onSnapshot, query } from 'firebase/firestore';
 import { Shield, ShieldAlert, UserCheck, UserX, Search, Loader, Database, CheckCircle, Hourglass, X, AlertTriangle } from 'lucide-react';
 import { deduplicarEntidades } from '@/utils/deduplicar';
 import { useVirtualizer } from '@tanstack/react-virtual';
+import { useSocket } from '@/hooks/useSocket';
 
 // ✅ Normalización de API_BASE_URL para evitar sufijos '/api' duplicados
 const RAW_API_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
 const API_BASE_URL = RAW_API_URL.replace(/\/api\/?$/, '');
 
+// 💰 Helper canónico para resolución unificada de saldo multirrol (idéntico a DirectorioGlobal y GestionBilleteras)
+const resolverSaldoUnificado = (u) => {
+    try {
+        if (!u || typeof u !== 'object') return 0;
+        const candidatos = [
+            u?.billetera?.saldo,
+            u?.saldoWallet,
+            u?.saldo,
+            u?.balance,
+            typeof u?.billetera === 'number' ? u.billetera : undefined
+        ]
+            .filter((v) => v !== undefined && v !== null && !Number.isNaN(Number(v)))
+            .map((v) => Math.round(Number(v)));
+
+        if (candidatos.length === 0) return 0;
+        const saldoPositivo = candidatos.find((v) => v > 0);
+        return saldoPositivo !== undefined ? saldoPositivo : candidatos[0];
+    } catch (err) {
+        console.error('❌ [CIMCO-OPERADORES] Error al resolver saldo unificado:', err);
+        return 0;
+    }
+};
+
 const normalizarEntidadUsuario = (idDoc, rawData = {}) => {
     const rolEstandar = (rawData?.rol || rawData?.role || rawData?.subrol || 'operador').toString().toLowerCase().trim();
+    const saldoUnificado = resolverSaldoUnificado(rawData);
     
     let esActivo = true;
     if (rawData?.isActive !== undefined) {
@@ -37,12 +64,17 @@ const normalizarEntidadUsuario = (idDoc, rawData = {}) => {
         ...rawData,
         rol: rolEstandar,
         role: rolEstandar,
+        saldo: saldoUnificado,
+        saldoWallet: saldoUnificado,
         estado: rawData?.estado || (esActivo ? 'APROBADO' : 'PENDIENTE'),
         isActive: esActivo
     };
 };
 
-export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConductor }) => {
+export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConductor, socket: socketProp = null }) => {
+    const socketContext = useSocket?.() || {};
+    const socket = socketProp || socketContext?.socket || null;
+
     const [usuariosLocal, setUsuariosLocal] = useState([]);
     const [busqueda, setBusqueda] = useState('');
     const [loading, setLoading] = useState(!conductoresProp);
@@ -138,6 +170,83 @@ export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConduct
         };
     }, [conductoresProp]);
 
+    // ⚡ LISTENER SOCKET.IO EN TIEMPO REAL - ACTUALIZACIÓN DE SALDO DE OPERADORES
+    useEffect(() => {
+        if (!socket) return;
+
+        const manejarActualizacionSaldo = (payload) => {
+            try {
+                if (!payload || !isMounted.current) return;
+                const { usuarioId, targetUserId, nuevoSaldo } = payload;
+                const idBuscado = usuarioId || targetUserId;
+                if (!idBuscado) return;
+
+                const saldoActualizado = Math.round(Number(nuevoSaldo) || 0);
+
+                setUsuariosLocal((prev) =>
+                    (prev || []).map((u) => {
+                        const uId = u.id || u._id || u.uid;
+                        if (String(uId || '') !== String(idBuscado)) return u;
+                        return {
+                            ...u,
+                            saldo: saldoActualizado,
+                            saldoWallet: saldoActualizado,
+                            balance: saldoActualizado,
+                            billetera: {
+                                ...(typeof u.billetera === 'object' && u.billetera !== null ? u.billetera : {}),
+                                saldo: saldoActualizado
+                            }
+                        };
+                    })
+                );
+
+                setModalModeracion((prevModal) => {
+                    if (!prevModal.isOpen || !prevModal.operador) return prevModal;
+                    const modalOpId = prevModal.operador.id || prevModal.operador._id || prevModal.operador.uid;
+                    if (String(modalOpId || '') !== String(idBuscado)) return prevModal;
+
+                    const operadorActualizado = {
+                        ...prevModal.operador,
+                        saldo: saldoActualizado,
+                        saldoWallet: saldoActualizado,
+                        balance: saldoActualizado,
+                        billetera: {
+                            ...(typeof prevModal.operador.billetera === 'object' && prevModal.operador.billetera !== null
+                                ? prevModal.operador.billetera
+                                : {}),
+                            saldo: saldoActualizado
+                        }
+                    };
+
+                    if (prevModal.accion === 'ACTIVAR' && saldoActualizado >= 2000) {
+                        setErrorModal(null);
+                    }
+
+                    return {
+                        ...prevModal,
+                        operador: operadorActualizado
+                    };
+                });
+            } catch (err) {
+                console.error('❌ [CIMCO-OPERADORES] Error al procesar actualización de saldo vía socket:', err);
+            }
+        };
+
+        try {
+            socket.on('admin_saldo_usuario_actualizado', manejarActualizacionSaldo);
+        } catch (err) {
+            console.error('❌ [CIMCO-OPERADORES] Error al registrar listener socket:', err);
+        }
+
+        return () => {
+            try {
+                socket.off('admin_saldo_usuario_actualizado', manejarActualizacionSaldo);
+            } catch (err) {
+                console.error('❌ [CIMCO-OPERADORES] Error al remover listener socket:', err);
+            }
+        };
+    }, [socket]);
+
     // ⚡ MEMOIZACIÓN ATÓMICA DE DEDUPLICACIÓN: Evita recrear arreglos en cada fotograma
     const listaDeduplicada = useMemo(() => {
         const fuenteOriginal = conductoresProp || usuariosLocal;
@@ -192,7 +301,7 @@ export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConduct
         const nuevoActive = esAprobar ? true : (esSuspender ? false : true);
         const nuevoEstado = esAprobar ? 'APROBADO' : (esSuspender ? 'INACTIVO' : 'APROBADO');
 
-        const saldoNum = Number(operador.saldoWallet || operador.saldo || operador.balance || 0);
+        const saldoNum = resolverSaldoUnificado(operador);
         let errorInicial = null;
 
         if (accion === 'ACTIVAR' && saldoNum < 2000) {
@@ -228,7 +337,7 @@ export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConduct
         const { operador, accion, nuevoEstado, nuevoActive } = modalModeracion;
         if (!operador) return;
 
-        const saldoNum = Number(operador.saldoWallet || operador.saldo || operador.balance || 0);
+        const saldoNum = resolverSaldoUnificado(operador);
         if (accion === 'ACTIVAR' && saldoNum < 2000) {
             setErrorModal('Acción bloqueada: El operador posee un saldo inferior a $2.000 COP. Recargue el saldo antes de activar.');
             return;
@@ -304,6 +413,8 @@ export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConduct
         }
     };
 
+    const saldoModalActual = modalModeracion.operador ? resolverSaldoUnificado(modalModeracion.operador) : 0;
+
     return (
         <div className="w-full flex flex-col gap-4 font-mono antialiased text-zinc-100 relative">
             {/* PANEL DE BÚSQUEDA */}
@@ -370,7 +481,7 @@ export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConduct
                                             const keyEstable = c._reactKey || idValido || `op-${virtualRow.index}`;
                                             const subrolVisual = c.subrol || c.rol || c.role || 'Mototaxi';
                                             const estaAprobado = c.estado === 'APROBADO' || c.estado === 'active';
-                                            const saldoNum = Number(c.saldoWallet || c.saldo || c.balance || 0);
+                                            const saldoNum = resolverSaldoUnificado(c);
 
                                             return (
                                                 <div
@@ -494,11 +605,11 @@ export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConduct
                             <div className="flex justify-between items-center">
                                 <span className="text-zinc-500 text-[10px] uppercase font-bold">Saldo Actual:</span>
                                 <span className={`font-mono font-bold text-xs ${
-                                    Number(modalModeracion.operador.saldoWallet || modalModeracion.operador.saldo || modalModeracion.operador.balance || 0) < 2000
+                                    saldoModalActual < 2000
                                         ? 'text-orange-400'
                                         : 'text-emerald-400'
                                 }`}>
-                                    ${Number(modalModeracion.operador.saldoWallet || modalModeracion.operador.saldo || modalModeracion.operador.balance || 0).toLocaleString('es-CO')} COP
+                                    ${saldoModalActual.toLocaleString('es-CO')} COP
                                 </span>
                             </div>
                             <div className="flex justify-between items-center">
@@ -526,7 +637,7 @@ export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConduct
                                 value={justificacion}
                                 onChange={(e) => setJustificacion(e.target.value)}
                                 placeholder="Ingrese el motivo detallado de la moderación para el libro de auditoría central..."
-                                disabled={procesandoModeracion || (modalModeracion.accion === 'ACTIVAR' && Number(modalModeracion.operador.saldoWallet || modalModeracion.operador.saldo || modalModeracion.operador.balance || 0) < 2000)}
+                                disabled={procesandoModeracion || (modalModeracion.accion === 'ACTIVAR' && saldoModalActual < 2000)}
                                 className="w-full bg-zinc-950/80 border border-white/10 rounded-xl p-3 text-xs text-white placeholder-zinc-600 focus:outline-none focus:border-yellow-500/40 transition-colors uppercase resize-none font-mono disabled:opacity-50"
                             />
                         </div>
@@ -549,7 +660,7 @@ export const ListaOperadores = ({ conductores: conductoresProp, onAprobarConduct
                             </button>
                             <button
                                 onClick={ejecutarModeracion}
-                                disabled={procesandoModeracion || (modalModeracion.accion === 'ACTIVAR' && Number(modalModeracion.operador.saldoWallet || modalModeracion.operador.saldo || modalModeracion.operador.balance || 0) < 2000)}
+                                disabled={procesandoModeracion || (modalModeracion.accion === 'ACTIVAR' && saldoModalActual < 2000)}
                                 className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-wider text-white shadow-lg transition active:scale-95 flex items-center gap-2 ${
                                     modalModeracion.accion === 'SUSPENDER'
                                         ? 'bg-red-600 hover:bg-red-500 shadow-red-600/20'

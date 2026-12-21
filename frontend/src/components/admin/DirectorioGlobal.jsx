@@ -1,12 +1,13 @@
-// Versión Arquitectura: V3.0.0 - Memoización de filtrado/deduplicación con useMemo e invalidación/redirección de sesión global en 401
+// Versión Arquitectura: V3.1.0 - Unificación canónica de lectura de saldos y sincronización anidada Socket.io
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\components\admin\DirectorioGlobal.jsx
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\components\admin\DirectorioGlobal.jsx
  * Misión: Monitoreo, filtrado, auditoría unificada, sincronización Socket.io en tiempo real y exportación centralizada a Excel (XLSX).
  * UI Standard: CIMCO-UI V9.3 Pure Glassmorphism.
- * Ajustes V3.0.0:
- *   1. Memoización optimizada de filtrado y deduplicación mediante useMemo con dependencias [usuarios, busqueda, filtroRol] para evitar sobrecarga de CPU.
- *   2. Propagación global de sesión ante errores 401 (Unauthorized): Limpieza de token, invalidación de AuthContext mediante authService/useAuth y redirección automática a /login.
- *   3. Preservación atómica de la lógica previa: Socket.io, AbortController, umbral $2,000 COP, exportaciones dinámicas XLSX y Glassmorphism visual.
+ * Ajustes V3.1.0:
+ *   1. Incorporación de resolverSaldoUnificado(u) para unificar la extracción de saldos entre colecciones (usuarios, pasajeros, conductores)
+ *      evitando que campos legacy en 0 oculten saldos reales activos.
+ *   2. Uso consistente de resolverSaldoUnificado(usr) en el renderizado de la tabla, validación de umbral $2,000 COP y exportación XLSX.
+ *   3. Actualización sincronizada de billetera.saldo, saldoWallet, saldo y balance en el listener Socket.io admin_saldo_usuario_actualizado.
  */
 
 import React, { useState, useEffect, useMemo } from 'react';
@@ -18,6 +19,30 @@ import { useAuth } from '@/hooks/useAuth';
 // Saneamiento de URL base para entornos locales y despliegues en Vercel
 const RAW_API_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
 const API_BASE_URL = RAW_API_URL.replace(/\/api\/?$/, '');
+
+// 💰 Helper canónico para resolución unificada de saldo multirrol (evita falsos $0 por campos legacy)
+const resolverSaldoUnificado = (u) => {
+    try {
+        if (!u || typeof u !== 'object') return 0;
+        const candidatos = [
+            u?.billetera?.saldo,
+            u?.saldoWallet,
+            u?.saldo,
+            u?.balance,
+            typeof u?.billetera === 'number' ? u.billetera : undefined
+        ]
+            .filter((v) => v !== undefined && v !== null && !Number.isNaN(Number(v)))
+            .map((v) => Math.round(Number(v)));
+
+        if (candidatos.length === 0) return 0;
+        // Si existe un saldo positivo activo en cualquiera de los campos sincronizados, priorizarlo sobre un 0 heredado
+        const saldoPositivo = candidatos.find((v) => v > 0);
+        return saldoPositivo !== undefined ? saldoPositivo : candidatos[0];
+    } catch (err) {
+        console.error('❌ Error al resolver saldo unificado:', err);
+        return 0;
+    }
+};
 
 // 🛡️ Helper global de deduplicación para el Frontend (Blindaje anti-undefined)
 const deduplicarUsuarios = (lista) => {
@@ -91,8 +116,15 @@ export const DirectorioGlobal = ({ socket }) => {
                 // Extracción defensiva multiformato de lista de usuarios
                 const listaData = data?.usuarios || data?.data || (Array.isArray(data) ? data : []);
 
-                // 🔒 APLICAMOS FILTRO ANTI-DUPLICADOS
-                const listaLimpia = deduplicarUsuarios(listaData);
+                // 🔒 APLICAMOS FILTRO ANTI-DUPLICADOS Y NORMALIZACIÓN DE SALDO
+                const listaLimpia = deduplicarUsuarios(listaData).map((u) => {
+                    const saldoNormalizado = resolverSaldoUnificado(u);
+                    return {
+                        ...u,
+                        saldo: saldoNormalizado,
+                        saldoWallet: saldoNormalizado
+                    };
+                });
 
                 setUsuarios(listaLimpia);
                 setLoading(false);
@@ -136,14 +168,32 @@ export const DirectorioGlobal = ({ socket }) => {
         const manejarActualizacionSaldo = (payload) => {
             try {
                 if (!payload) return;
-                const { usuarioId, nuevoSaldo } = payload;
-                if (!usuarioId) return;
+                const { usuarioId, targetUserId, nuevoSaldo } = payload;
+                const idBuscado = usuarioId || targetUserId;
+                if (!idBuscado) return;
+
+                const saldoActualizado = Math.round(Number(nuevoSaldo) || 0);
 
                 setUsuarios((prevUsuarios) =>
                     prevUsuarios.map((user) => {
                         if (!user) return user;
-                        const esTarget = user?._id === usuarioId || user?.id === usuarioId || user?.uid === usuarioId;
-                        return esTarget ? { ...user, saldoWallet: nuevoSaldo, saldo: nuevoSaldo } : user;
+                        const esTarget =
+                            String(user?._id || '') === String(idBuscado) ||
+                            String(user?.id || '') === String(idBuscado) ||
+                            String(user?.uid || '') === String(idBuscado);
+
+                        if (!esTarget) return user;
+
+                        return {
+                            ...user,
+                            saldoWallet: saldoActualizado,
+                            saldo: saldoActualizado,
+                            balance: saldoActualizado,
+                            billetera: {
+                                ...(typeof user?.billetera === 'object' && user?.billetera !== null ? user.billetera : {}),
+                                saldo: saldoActualizado
+                            }
+                        };
                     })
                 );
             } catch (err) {
@@ -169,16 +219,8 @@ export const DirectorioGlobal = ({ socket }) => {
     // Helper para normalizar y mostrar el nombre de entidad
     const getNombre = (u) => u?.nombre || u?.fullName || u?.nombreCompleto || u?.nombreUsuario || u?.displayName || 'SIN REGISTRO';
 
-    // Helper para extracción defensiva del saldoWallet de la entidad usando coalescencia nula
-    const getSaldoWallet = (u) => {
-        try {
-            const val = u?.billetera?.saldo ?? u?.saldoWallet ?? u?.saldo ?? u?.balance ?? u?.billetera ?? 0;
-            return typeof val === 'number' ? val : (Number(val) || 0);
-        } catch (err) {
-            console.error('❌ Error al calcular saldo wallet:', err);
-            return 0;
-        }
-    };
+    // Helper para extracción defensiva del saldoWallet de la entidad
+    const getSaldoWallet = (u) => resolverSaldoUnificado(u);
 
     // Helper para obtención defensiva de marcas de tiempo o auditoría
     const getTimestampAuditoria = (objeto) => {
@@ -514,7 +556,7 @@ export const DirectorioGlobal = ({ socket }) => {
                                     const email = usr?.email || 'SIN EMAIL';
                                     const tel = usr?.telefono || usr?.telefonoMovil || 'N/A';
                                     const empresa = usr?.cooperativa_nombre || usr?.empresa || usr?.cooperativa || usr?.entidad || 'SISTEMA CENTRAL';
-                                    const saldo = usr?.billetera?.saldo ?? usr?.saldoWallet ?? 0;
+                                    const saldo = getSaldoWallet(usr);
 
                                     return (
                                         <tr key={usr?._reactKey || usr?._id || usr?.id} className="hover:bg-white/[0.02] transition-colors">

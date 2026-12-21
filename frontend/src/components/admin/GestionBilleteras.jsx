@@ -1,8 +1,14 @@
-// Versión Arquitectura: V16.0 - Blindaje Producción: Token Híbrido, Timeout de Red e Idempotencia Persistente
+// Versión Arquitectura: V17.0 - Unificación Canónica de Saldos y Sincronización Tiempo Real Socket.io
 /**
- * Ubicación: frontend/src/components/admin/GestionBilleteras.jsx
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\components\admin\GestionBilleteras.jsx
  * Misión: Monitoreo global de saldos y ejecución de ajustes de capital (Abono / Débito Manual) para todos los actores:
  *         Pasajeros, Mototaxistas, Motoparrilleros, Montacargas, Despachadores y Conductores.
+ * Ajustes V17.0:
+ *   1. Incorporación de resolverSaldoUnificado(u) para evitar que campos legacy en 0 (ej. saldoWallet: 0)
+ *      oculten saldos reales activos almacenados en billetera.saldo, saldo o balance.
+ *   2. Suscripción reactiva en tiempo real al evento Socket.io 'admin_saldo_usuario_actualizado'
+ *      para reflejar recargas, devoluciones y cobros de comisión sin recargar manualmente.
+ *   3. Preservación atómica de token híbrido, idempotencia persistente y timeouts de red de V16.0.
  */
 
 import React, { useState, useEffect, useRef } from 'react';
@@ -13,10 +19,34 @@ import {
     AlertCircle, CheckCircle2, ShieldAlert, ServerOff, Loader, Info
 } from 'lucide-react';
 import { deduplicarEntidades } from '@/utils/deduplicar';
+import { useSocket } from '@/hooks/useSocket';
 
 // ✅ Normalización segura de API_BASE_URL (Puerto 8080 en local, sin localhost en producción)
 const RAW_API_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:8080' : '');
 const API_BASE_URL = RAW_API_URL.replace(/\/api\/?$/, '');
+
+// 💰 Helper canónico para resolución unificada de saldo multirrol (idéntico a DirectorioGlobal)
+const resolverSaldoUnificado = (u) => {
+    try {
+        if (!u || typeof u !== 'object') return 0;
+        const candidatos = [
+            u?.billetera?.saldo,
+            u?.saldoWallet,
+            u?.saldo,
+            u?.balance,
+            typeof u?.billetera === 'number' ? u.billetera : undefined
+        ]
+            .filter((v) => v !== undefined && v !== null && !Number.isNaN(Number(v)))
+            .map((v) => Math.round(Number(v)));
+
+        if (candidatos.length === 0) return 0;
+        const saldoPositivo = candidatos.find((v) => v > 0);
+        return saldoPositivo !== undefined ? saldoPositivo : candidatos[0];
+    } catch (err) {
+        console.error('❌ [CIMCO-BILLETERAS] Error al resolver saldo unificado:', err);
+        return 0;
+    }
+};
 
 // 🛡️ Helper global de desduplicación para el Frontend con garantía de _reactKey
 const deduplicarUsuarios = (lista) => {
@@ -65,7 +95,10 @@ const obtenerTokenAutorizacion = async () => {
     return '';
 };
 
-export const GestionBilleteras = () => {
+export const GestionBilleteras = ({ socket: socketProp = null }) => {
+    const socketContext = useSocket?.() || {};
+    const socket = socketProp || socketContext?.socket || null;
+
     const [cuentas, setCuentas] = useState([]);
     const [walletsMap, setWalletsMap] = useState({});
     const [cargando, setCargando] = useState(true);
@@ -169,7 +202,7 @@ export const GestionBilleteras = () => {
 
                     if (isMounted.current) {
                         const listaProcesada = listaUsuarios.map(u => {
-                            const rawSaldo = u.saldoWallet !== undefined ? u.saldoWallet : (u.billetera?.saldo !== undefined ? u.billetera.saldo : (u.saldo || u.balance || 0));
+                            const saldoUnificado = resolverSaldoUnificado(u);
                             const idResuelto = u.id || u._id || u.uid;
                             return {
                                 ...u,
@@ -177,13 +210,14 @@ export const GestionBilleteras = () => {
                                 uid: idResuelto,
                                 id: idResuelto,
                                 nombre: obtenerNombreMostrar(u),
-                                telefono: u.telefono || 'N/A',
+                                telefono: u.telefono || u.telefonoMovil || 'N/A',
                                 email: u.email || 'SIN_CORREO',
                                 rol: u.rol || u.role || 'USUARIO',
                                 subrol: u.subrol,
                                 entidad: u.entidad,
                                 origen: u.origen || 'USUARIOS',
-                                saldo: Math.round(Number(rawSaldo) || 0),
+                                saldo: saldoUnificado,
+                                saldoWallet: saldoUnificado,
                                 rawUserData: u
                             };
                         });
@@ -211,20 +245,21 @@ export const GestionBilleteras = () => {
                     const u = docSnap.data();
                     const idDoc = docSnap.id;
                     const idResuelto = u.id || u._id || u.uid || idDoc;
-                    const rawSaldo = u.saldoWallet !== undefined ? u.saldoWallet : (u.billetera?.saldo !== undefined ? u.billetera.saldo : (u.saldo || u.balance || 0));
+                    const saldoUnificado = resolverSaldoUnificado(u);
                     return {
                         ...u,
                         _id: idResuelto,
                         uid: idResuelto,
                         id: idResuelto,
                         nombre: obtenerNombreMostrar({ id: idResuelto, ...u }),
-                        telefono: u.telefono || 'N/A',
+                        telefono: u.telefono || u.telefonoMovil || 'N/A',
                         email: u.email || 'SIN_CORREO',
                         rol: u.rol || u.role || 'USUARIO',
                         subrol: u.subrol,
                         entidad: u.entidad,
                         origen: u.origen || 'USUARIOS',
-                        saldo: Math.round(Number(rawSaldo) || 0),
+                        saldo: saldoUnificado,
+                        saldoWallet: saldoUnificado,
                         rawUserData: u
                     };
                 });
@@ -274,11 +309,75 @@ export const GestionBilleteras = () => {
         };
     }, []);
 
+    // ⚡ LISTENER SOCKET.IO EN TIEMPO REAL - ACTUALIZACIÓN REACTIVA DE BÓVEDAS
+    useEffect(() => {
+        if (!socket) return;
+
+        const manejarActualizacionSaldo = (payload) => {
+            try {
+                if (!payload || !isMounted.current) return;
+                const { usuarioId, targetUserId, nuevoSaldo } = payload;
+                const idBuscado = usuarioId || targetUserId;
+                if (!idBuscado) return;
+
+                const saldoActualizado = Math.round(Number(nuevoSaldo) || 0);
+
+                setCuentas((prevCuentas) =>
+                    (prevCuentas || []).map((u) => {
+                        const uId = u.id || u._id || u.uid;
+                        if (String(uId || '') !== String(idBuscado)) return u;
+
+                        return {
+                            ...u,
+                            saldo: saldoActualizado,
+                            saldoWallet: saldoActualizado,
+                            balance: saldoActualizado,
+                            billetera: {
+                                ...(typeof u.billetera === 'object' && u.billetera !== null ? u.billetera : {}),
+                                saldo: saldoActualizado
+                            }
+                        };
+                    })
+                );
+
+                setWalletsMap((prevMap) => {
+                    if (!prevMap || !prevMap[idBuscado]) return prevMap;
+                    return {
+                        ...prevMap,
+                        [idBuscado]: {
+                            ...prevMap[idBuscado],
+                            balance: saldoActualizado,
+                            saldo: saldoActualizado
+                        }
+                    };
+                });
+            } catch (err) {
+                console.error('❌ [CIMCO-BILLETERAS] Error al procesar actualización de saldo vía socket:', err);
+            }
+        };
+
+        try {
+            socket.on('admin_saldo_usuario_actualizado', manejarActualizacionSaldo);
+        } catch (err) {
+            console.error('❌ [CIMCO-BILLETERAS] Error al registrar listener socket:', err);
+        }
+
+        return () => {
+            try {
+                socket.off('admin_saldo_usuario_actualizado', manejarActualizacionSaldo);
+            } catch (err) {
+                console.error('❌ [CIMCO-BILLETERAS] Error al remover listener socket:', err);
+            }
+        };
+    }, [socket]);
+
     const cuentasMapeadas = cuentas.map(c => {
         const keyId = c.id || c._id || c.uid;
         const wData = walletsMap[keyId] || {};
-        const rawSaldo = wData.balance !== undefined ? wData.balance : (wData.saldo !== undefined ? wData.saldo : c.saldo);
-        const saldoFinal = Math.round(Number(rawSaldo) || 0);
+        const saldoWalletMap = resolverSaldoUnificado(wData);
+        const saldoBase = resolverSaldoUnificado(c);
+        const saldoFinal = walletsMap[keyId] ? (saldoWalletMap > 0 ? saldoWalletMap : saldoBase) : saldoBase;
+
         return {
             ...c,
             saldo: saldoFinal,
@@ -343,7 +442,7 @@ export const GestionBilleteras = () => {
             return;
         }
 
-        const saldoDisponible = Math.round(Number(cuentaSeleccionada.saldoWallet ?? cuentaSeleccionada.saldo ?? 0));
+        const saldoDisponible = resolverSaldoUnificado(cuentaSeleccionada);
 
         if (tipoOperacion === 'DEBITO' && montoNumerico > saldoDisponible) {
             mostrarNotificacion(`No puedes debitar más del saldo disponible ($${saldoDisponible.toLocaleString('es-CO')} COP)`, 'error');
@@ -427,8 +526,9 @@ export const GestionBilleteras = () => {
                                     ...u,
                                     saldo: nuevoSaldoCalculado,
                                     saldoWallet: nuevoSaldoCalculado,
+                                    balance: nuevoSaldoCalculado,
                                     billetera: {
-                                        ...(u.billetera || {}),
+                                        ...(typeof u.billetera === 'object' && u.billetera !== null ? u.billetera : {}),
                                         saldo: nuevoSaldoCalculado
                                     }
                                 };
@@ -553,8 +653,9 @@ export const GestionBilleteras = () => {
                                 const idCuenta = cuenta.id || cuenta._id || cuenta.uid;
                                 const idSel = cuentaSeleccionada?.id || cuentaSeleccionada?._id || cuentaSeleccionada?.uid;
                                 const esSeleccionado = idSel === idCuenta;
-                                const esSaldoBajo = cuenta.saldo < 2000;
-                                const esSaldoCero = cuenta.saldo <= 0;
+                                const saldoCuenta = resolverSaldoUnificado(cuenta);
+                                const esSaldoBajo = saldoCuenta < 2000;
+                                const esSaldoCero = saldoCuenta <= 0;
 
                                 return (
                                     <div
@@ -605,7 +706,7 @@ export const GestionBilleteras = () => {
                                                         ? 'text-amber-400'
                                                         : 'text-emerald-400'
                                                 }`}>
-                                                    ${(cuenta.saldo || 0).toLocaleString('es-CO')} <span className="text-[9px] text-zinc-500">COP</span>
+                                                    ${saldoCuenta.toLocaleString('es-CO')} <span className="text-[9px] text-zinc-500">COP</span>
                                                 </p>
                                             </div>
 
@@ -654,8 +755,8 @@ export const GestionBilleteras = () => {
                                     <div className="pt-2 flex justify-between items-center text-[10px] border-t border-white/5 text-zinc-400">
                                         <span>Saldo Actual:</span>
                                         <span className={`font-bold ${
-                                            cuentaSeleccionada.saldo < 2000 ? 'text-amber-400' : 'text-emerald-400'
-                                        }`}>${(cuentaSeleccionada.saldo || 0).toLocaleString('es-CO')} COP</span>
+                                            resolverSaldoUnificado(cuentaSeleccionada) < 2000 ? 'text-amber-400' : 'text-emerald-400'
+                                        }`}>${resolverSaldoUnificado(cuentaSeleccionada).toLocaleString('es-CO')} COP</span>
                                     </div>
 
                                     {/* 📜 Despliegue de la Regla de Comisión */}
