@@ -1,6 +1,6 @@
-// Versión Arquitectura: V15.1 - Blindaje de Socket.io en Bundle Vite y Sincronización Financiera Unificada ($131.000 COP)
+// Versión Arquitectura: V15.2 - Eliminación de new Map() para inmune minificación Vite y Consolidación ($131.000 COP)
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\admin\AdminDashboard.jsx
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\pages\admin\AdminDashboard.jsx
  * Misión: Consola gerencial principal con cálculo unificado de Capital Circulante multi-colección (usuarios + pasajeros + conductores),
  *         sincronización instantánea vía Socket.io ante recargas en Billeteras y cancelación segura de peticiones con AbortController.
  * UI Standard: CIMCO-UI V9.3 Pure Glassmorphism.
@@ -199,18 +199,19 @@ const AdminDashboard = () => {
                         : (dataDir?.usuarios || dataDir?.data || dataDir?.directorio || []);
 
                     if (Array.isArray(actoresRaw) && actoresRaw.length > 0) {
-                        const mapaUnico = new Map();
-                        actoresRaw.forEach((actor) => {
-                            const key = String(actor?._id || actor?.id || actor?.uid || actor?.email || actor?.telefono || '');
-                            if (key && !mapaUnico.has(key)) {
-                                mapaUnico.set(key, actor);
-                            }
-                        });
-
+                        const vistos = Object.create(null);
                         let sumaGlobal = 0;
-                        mapaUnico.forEach((actor) => {
-                            sumaGlobal += resolverSaldoUnificado(actor);
-                        });
+
+                        for (let i = 0; i < actoresRaw.length; i++) {
+                            const actor = actoresRaw[i];
+                            const key = String(
+                                actor?._id || actor?.id || actor?.uid || actor?.email || actor?.telefono || `idx_${i}`
+                            );
+                            if (!vistos[key]) {
+                                vistos[key] = true;
+                                sumaGlobal += resolverSaldoUnificado(actor);
+                            }
+                        }
 
                         capitalUnificado = sumaGlobal;
                     } else if (typeof dataDir?.capitalCirculante === 'number') {
