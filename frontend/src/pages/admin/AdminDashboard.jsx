@@ -1,4 +1,4 @@
-// Versión Arquitectura: V15.0 - Sincronización Financiera Unificada ($131.000 COP) y Escucha Socket.io en Tiempo Real
+// Versión Arquitectura: V15.1 - Blindaje de Socket.io en Bundle Vite y Sincronización Financiera Unificada ($131.000 COP)
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\admin\AdminDashboard.jsx
  * Misión: Consola gerencial principal con cálculo unificado de Capital Circulante multi-colección (usuarios + pasajeros + conductores),
@@ -8,7 +8,7 @@
 
 import React, { useState, useEffect, useCallback, useRef, Suspense, lazy } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { io } from 'socket.io-client';
+import * as SocketIOClient from 'socket.io-client';
 import { 
     ShieldAlert, Wallet, Map, UserCheck, QrCode, LayoutDashboard, LogOut, Activity, Users, KeyRound, Loader,
     ShieldCheck, Building2, Receipt
@@ -67,6 +67,32 @@ const getApiBaseUrl = () => {
     return 'https://proyectoscimco-gap5.onrender.com';
 };
 
+// 🔌 RESOLUCIÓN SEGURA DEL CLIENTE SOCKET.IO COMPATIBLE CON ROLLUP/VITE MINIFICADO
+const crearConexionSocketSegura = (url) => {
+    try {
+        const factory =
+            (typeof SocketIOClient.io === 'function' && SocketIOClient.io) ||
+            (typeof SocketIOClient.default === 'function' && SocketIOClient.default) ||
+            (typeof SocketIOClient.default?.io === 'function' && SocketIOClient.default.io) ||
+            (typeof SocketIOClient.connect === 'function' && SocketIOClient.connect) ||
+            (typeof window !== 'undefined' && typeof window.io === 'function' && window.io);
+
+        if (typeof factory !== 'function') {
+            console.warn('⚠️ [CIMCO-SOCKET] Cliente Socket.io no disponible como función en el bundle.');
+            return null;
+        }
+
+        return factory(url, {
+            transports: ['websocket', 'polling'],
+            reconnectionAttempts: 5,
+            reconnectionDelay: 2000
+        });
+    } catch (err) {
+        console.warn('⚠️ [CIMCO-SOCKET] Error inicializando socket secundario:', err);
+        return null;
+    }
+};
+
 const AdminDashboard = () => {
     const { user, logout } = useAuth();
     const [searchParams, setSearchParams] = useSearchParams();
@@ -106,7 +132,13 @@ const AdminDashboard = () => {
 
     // Helper para recuperar token JWT REST con guardas anti-undefined
     const getAuthToken = useCallback(async () => {
-        let token = user?.token || localStorage.getItem('token') || localStorage.getItem('cimco_token');
+        let token =
+            user?.token ||
+            localStorage.getItem('token') ||
+            localStorage.getItem('cimco_token') ||
+            localStorage.getItem('authToken') ||
+            localStorage.getItem('jwt');
+
         if (!token && auth?.currentUser) {
             try {
                 token = await auth.currentUser.getIdToken();
@@ -126,8 +158,8 @@ const AdminDashboard = () => {
             if (signal?.aborted) return;
 
             const headers = {
-                'Authorization': `Bearer ${token}`,
-                'Content-Type': 'application/json'
+                'Content-Type': 'application/json',
+                ...(token ? { 'Authorization': `Bearer ${token}` } : {})
             };
 
             const [resUsers, resDirectorio, resCapital] = await Promise.allSettled([
@@ -144,53 +176,65 @@ const AdminDashboard = () => {
 
             // 1. Conteo de usuarios base y credenciales administrativas
             if (resUsers.status === 'fulfilled' && resUsers.value?.ok) {
-                const dataUsers = await resUsers.value.json();
-                const list = Array.isArray(dataUsers) ? dataUsers : (dataUsers?.data || dataUsers?.usuarios || []);
-                if (Array.isArray(list)) {
-                    totalUsers = list.length;
-                    const rolesCredenciales = ['admin', 'oficina', 'despachador', 'ceo', 'secretaria', 'auxiliar'];
-                    const filtrados = list.filter(u => rolesCredenciales.includes(String(u?.role || u?.rol || '').toLowerCase()));
-                    totalCreds = filtrados.length > 0 ? filtrados.length : 2;
+                try {
+                    const dataUsers = await resUsers.value.json();
+                    const list = Array.isArray(dataUsers) ? dataUsers : (dataUsers?.data || dataUsers?.usuarios || []);
+                    if (Array.isArray(list)) {
+                        totalUsers = list.length;
+                        const rolesCredenciales = ['admin', 'oficina', 'despachador', 'ceo', 'secretaria', 'auxiliar'];
+                        const filtrados = list.filter(u => rolesCredenciales.includes(String(u?.role || u?.rol || '').toLowerCase()));
+                        totalCreds = filtrados.length > 0 ? filtrados.length : 2;
+                    }
+                } catch (parseErr) {
+                    console.warn('⚠️ Error parseando /api/admin/usuarios:', parseErr);
                 }
             }
 
             // 2. Cálculo exacto de Capital Circulante desde el Directorio Global unificado (usuarios + pasajeros + conductores)
             if (resDirectorio.status === 'fulfilled' && resDirectorio.value?.ok) {
-                const dataDir = await resDirectorio.value.json();
-                const actoresRaw = Array.isArray(dataDir)
-                    ? dataDir
-                    : (dataDir?.usuarios || dataDir?.data || dataDir?.directorio || []);
+                try {
+                    const dataDir = await resDirectorio.value.json();
+                    const actoresRaw = Array.isArray(dataDir)
+                        ? dataDir
+                        : (dataDir?.usuarios || dataDir?.data || dataDir?.directorio || []);
 
-                if (Array.isArray(actoresRaw) && actoresRaw.length > 0) {
-                    const mapaUnico = new Map();
-                    actoresRaw.forEach((actor) => {
-                        const key = String(actor?._id || actor?.id || actor?.uid || actor?.email || actor?.telefono || '');
-                        if (key && !mapaUnico.has(key)) {
-                            mapaUnico.set(key, actor);
-                        }
-                    });
+                    if (Array.isArray(actoresRaw) && actoresRaw.length > 0) {
+                        const mapaUnico = new Map();
+                        actoresRaw.forEach((actor) => {
+                            const key = String(actor?._id || actor?.id || actor?.uid || actor?.email || actor?.telefono || '');
+                            if (key && !mapaUnico.has(key)) {
+                                mapaUnico.set(key, actor);
+                            }
+                        });
 
-                    let sumaGlobal = 0;
-                    mapaUnico.forEach((actor) => {
-                        sumaGlobal += resolverSaldoUnificado(actor);
-                    });
+                        let sumaGlobal = 0;
+                        mapaUnico.forEach((actor) => {
+                            sumaGlobal += resolverSaldoUnificado(actor);
+                        });
 
-                    capitalUnificado = sumaGlobal;
-                } else if (typeof dataDir?.capitalCirculante === 'number') {
-                    capitalUnificado = dataDir.capitalCirculante;
+                        capitalUnificado = sumaGlobal;
+                    } else if (typeof dataDir?.capitalCirculante === 'number') {
+                        capitalUnificado = dataDir.capitalCirculante;
+                    }
+                } catch (parseDirErr) {
+                    console.warn('⚠️ Error parseando /api/usuarios/directorio-global:', parseDirErr);
                 }
             }
 
             // 3. Fallback al endpoint de métricas de conductores si directorio-global no respondió
             if (capitalUnificado === null && resCapital.status === 'fulfilled' && resCapital.value?.ok) {
-                const dataCap = await resCapital.value.json();
-                capitalUnificado = Number(
-                    dataCap?.capitalCirculante ??
-                    dataCap?.totalCapital ??
-                    dataCap?.data?.totalCapital ??
-                    dataCap?.total ??
-                    0
-                );
+                try {
+                    const dataCap = await resCapital.value.json();
+                    capitalUnificado = Number(
+                        dataCap?.capitalCirculante ??
+                        dataCap?.totalCapital ??
+                        dataCap?.data?.totalCapital ??
+                        dataCap?.total ??
+                        0
+                    );
+                } catch (parseCapErr) {
+                    console.warn('⚠️ Error parseando capital-circulante:', parseCapErr);
+                }
             }
 
             if (!signal?.aborted && isMountedRef.current) {
@@ -202,7 +246,7 @@ const AdminDashboard = () => {
                 }));
             }
         } catch (err) {
-            if (err.name === 'AbortError') return;
+            if (err?.name === 'AbortError') return;
             console.error('❌ Error actualizando métricas del dashboard:', err);
         }
     }, [getAuthToken]);
@@ -221,11 +265,8 @@ const AdminDashboard = () => {
     // ⚡ ESCUCHA EN TIEMPO REAL (SOCKET.IO): Actualiza Capital Circulante al instante al recargar en Billeteras
     useEffect(() => {
         const cleanBaseUrl = getApiBaseUrl();
-        const socket = io(cleanBaseUrl, {
-            transports: ['websocket', 'polling'],
-            reconnectionAttempts: 5,
-            reconnectionDelay: 2000
-        });
+        const socket = crearConexionSocketSegura(cleanBaseUrl);
+        if (!socket) return;
 
         const handleActualizacionFinanciera = () => {
             if (isMountedRef.current) {
@@ -238,10 +279,14 @@ const AdminDashboard = () => {
         socket.on('admin_capital_actualizado', handleActualizacionFinanciera);
 
         return () => {
-            socket.off('admin_saldo_usuario_actualizado', handleActualizacionFinanciera);
-            socket.off('saldo_actualizado', handleActualizacionFinanciera);
-            socket.off('admin_capital_actualizado', handleActualizacionFinanciera);
-            socket.disconnect();
+            try {
+                socket.off('admin_saldo_usuario_actualizado', handleActualizacionFinanciera);
+                socket.off('saldo_actualizado', handleActualizacionFinanciera);
+                socket.off('admin_capital_actualizado', handleActualizacionFinanciera);
+                socket.disconnect();
+            } catch {
+                // Limpieza silenciosa
+            }
         };
     }, [cargarMetricasConsolidadas]);
 
