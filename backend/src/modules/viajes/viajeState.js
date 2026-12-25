@@ -1,4 +1,4 @@
-// Versión Arquitectura: V2.1 - Transacciones Atómicas Mongoose/Firestore para Sincronización de Saldos en Finalización de Viajes (TAXIA CIMCO)
+// Versión Arquitectura: V2.2 - Alineación de MATRIZ_COMISIONES (10% Mototaxi/Motoparrillero, $500 Motocarga/Despachador)
 
 import mongoose from 'mongoose';
 import { getFirestore } from 'firebase-admin/firestore';
@@ -24,19 +24,23 @@ const TRANSICIONES_VALIDAS = Object.freeze({
 });
 
 /**
- * Matriz estandarizada de comisiones (Tarifa fija en COP o Porcentaje sobre el valor del viaje).
- * Si no se especifica subrol o regla exacta, aplica 'DEFAULT'.
+ * Matriz estandarizada de comisiones (Alineada con viaje.service.js - TAXIA CIMCO).
+ * - Mototaxi / Motoparrillero: 10% sobre el valor del viaje.
+ * - Motocarga / Despachador: $500 COP fijos.
+ * - Conductor Intermunicipal: $0 (la comisión de $500 COP la asume el despachador).
  */
 export const MATRIZ_COMISIONES = Object.freeze({
-  Mototaxi: Object.freeze({ DEFAULT: { tipo: 'FIJO', valor: 500 } }),
-  Motoparrillero: Object.freeze({ DEFAULT: { tipo: 'FIJO', valor: 500 } }),
-  Motocarga: Object.freeze({ DEFAULT: { tipo: 'FIJO', valor: 1000 } }),
+  Mototaxi: Object.freeze({ DEFAULT: { tipo: 'PORCENTAJE', valor: 0.10 } }),
+  Motoparrillero: Object.freeze({ DEFAULT: { tipo: 'PORCENTAJE', valor: 0.10 } }),
+  Motocarga: Object.freeze({ DEFAULT: { tipo: 'FIJO', valor: 500 } }),
+  Despachador: Object.freeze({ DEFAULT: { tipo: 'FIJO', valor: 500 } }),
   Conductor: Object.freeze({
+    Intermunicipal: { tipo: 'FIJO', valor: 0 },
     Taxi: { tipo: 'PORCENTAJE', valor: 0.10 },
-    Particular: { tipo: 'PORCENTAJE', valor: 0.12 },
+    Particular: { tipo: 'PORCENTAJE', valor: 0.10 },
     DEFAULT: { tipo: 'PORCENTAJE', valor: 0.10 }
   }),
-  DEFAULT: Object.freeze({ DEFAULT: { tipo: 'FIJO', valor: 500 } })
+  DEFAULT: Object.freeze({ DEFAULT: { tipo: 'PORCENTAJE', valor: 0.10 } })
 });
 
 /**
@@ -57,8 +61,8 @@ export const validarTransicion = (estadoActual, nuevoEstado) => {
 /**
  * Helper puro para calcular la comisión exacta a liquidar basándose en rol, subrol y valor total del servicio.
  * @param {Object} params
- * @param {string} params.rol - Rol operativo del prestador (ej. Mototaxi, Conductor)
- * @param {string} [params.subrol] - Subrol opcional (ej. Taxi, Particular)
+ * @param {string} params.rol - Rol operativo del prestador (ej. Mototaxi, Motoparrillero, Motocarga, Despachador, Conductor)
+ * @param {string} [params.subrol] - Subrol opcional (ej. Taxi, Intermunicipal)
  * @param {number} [params.valorViaje=0] - Valor base del servicio prestado
  * @returns {number} Monto final de comisión a descontar en COP
  */
@@ -67,8 +71,16 @@ export const calcularComisionServicio = ({ rol, subrol, valorViaje = 0 } = {}) =
   const subrolClean = subrol ? String(subrol).trim() : 'DEFAULT';
   const valorBase = Math.max(0, Number(valorViaje) || 0);
 
-  const configRol = MATRIZ_COMISIONES[rolClean] || MATRIZ_COMISIONES[Object.keys(MATRIZ_COMISIONES).find(r => r.toLowerCase() === rolClean.toLowerCase())] || MATRIZ_COMISIONES.DEFAULT;
-  const regla = configRol[subrolClean] || configRol.DEFAULT || MATRIZ_COMISIONES.DEFAULT.DEFAULT;
+  const configRol =
+    MATRIZ_COMISIONES[rolClean] ||
+    MATRIZ_COMISIONES[Object.keys(MATRIZ_COMISIONES).find(r => r.toLowerCase() === rolClean.toLowerCase())] ||
+    MATRIZ_COMISIONES.DEFAULT;
+
+  const regla =
+    configRol[subrolClean] ||
+    configRol[Object.keys(configRol).find(s => s.toLowerCase() === subrolClean.toLowerCase())] ||
+    configRol.DEFAULT ||
+    MATRIZ_COMISIONES.DEFAULT.DEFAULT;
 
   if (regla.tipo === 'PORCENTAJE') {
     return Math.round(valorBase * regla.valor);

@@ -1,17 +1,30 @@
-// Versión Arquitectura: V24.2 - Vinculación de connectionStatus para Pausa y Reanudación de Métricas en Vivo
+// Versión Arquitectura: V24.3 - Carga opcional segura de userService vía import.meta.glob (Anti-Error Vite)
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\hooks\useAdminMonitor.js
  * Misión: Abstraer suscripciones en tiempo real a los nodos críticos de Firestore con tolerancia a fallos por falta de índices,
- *         integración centralizada a userService/viajeService y pausado/reanudación reactiva de métricas según connectionStatus del socket.
+ *         integración centralizada a viajeService (y userService opcional) y pausado/reanudación reactiva según connectionStatus del socket.
  */
 
 import { useState, useEffect, useCallback } from 'react';
 import { db, FIRESTORE_PATHS } from '@/config/firebase';
 import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
 import { deduplicarEntidades } from '@/utils/deduplicar';
-import userService from '@/services/userService';
 import viajeService from '@/services/viajeService';
 import { useSocket } from '@/hooks/useSocket';
+
+// 🛡️ Detección segura en build-time (Vite): evita fallos de importación si userService.js no existe en disco
+const modulosUserService = import.meta.glob('../services/userService.js');
+
+const obtenerUserServiceOpcional = async () => {
+    const loader = modulosUserService['../services/userService.js'];
+    if (typeof loader !== 'function') return null;
+    try {
+        const mod = await loader();
+        return mod?.default || mod || null;
+    } catch {
+        return null;
+    }
+};
 
 export const useAdminMonitor = () => {
     const [conductores, setConductores] = useState([]);
@@ -31,6 +44,8 @@ export const useAdminMonitor = () => {
      */
     const cargarDatosServiciosCentrales = useCallback(async () => {
         try {
+            const userService = await obtenerUserServiceOpcional();
+
             // Carga paralela defensiva desde servicios centralizados
             const [respuestaConductores, respuestaViajes] = await Promise.allSettled([
                 userService?.getConductores ? userService.getConductores() : Promise.resolve(null),

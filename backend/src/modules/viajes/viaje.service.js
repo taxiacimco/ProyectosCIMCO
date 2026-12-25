@@ -1,10 +1,8 @@
-// Versión Arquitectura: V2.1 - Transacciones Atómicas Mongoose ACID para Finalización de Viajes, Sincronización de Saldos y Débitos de Comisión
+// Versión Arquitectura: V2.2 - Soporte de session ACID inyectada, tipo 'pago_viaje' y trazabilidad categoriaComision
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\viajes\viaje.service.js
  * Misión: Abstraer la lógica contable centralizada, matriz de comisiones por subrol y ejecución de transacciones
  * ACID con Mongoose Session para cobros/abonos en la billetera de Pasajeros, Conductores y Despachadores.
- * Integridad: Fusión Atómica. Mantiene retrocompatibilidad con `calcularComision` y `procesarPagoWalletTransaccional`
- * previos e implementa el protocolo transaccional de finalización de viajes anti-saldos negativos.
  */
 
 import mongoose from 'mongoose';
@@ -20,21 +18,22 @@ import HistorialSaldo from '../../models/HistorialSaldo.js';
  * @param {number} tarifa - Valor total del viaje en COP
  * @param {boolean} esIntermunicipal - Flag de servicio intermunicipal
  * @param {string|null} despachadorId - Identificador del despachador si asignó la ruta
- * @returns {object} { comisionConductor: number, comisionDespachador: number }
+ * @returns {object} { comisionConductor, comisionDespachador, categoriaComision }
  */
 export const calcularComisionPorSubrol = (subrol, tarifa, esIntermunicipal = false, despachadorId = null) => {
     const tarifaNumerica = Number(tarifa);
     if (isNaN(tarifaNumerica) || tarifaNumerica <= 0) {
-        return { comisionConductor: 0, comisionDespachador: 0 };
+        return { comisionConductor: 0, comisionDespachador: 0, categoriaComision: null };
     }
 
     const subrolNormalizado = String(subrol || '').toLowerCase().trim();
 
-    // 1️⃣ CONDUCTOR INTERMUNICIPAL
+    // 1️⃣ CONDUCTOR INTERMUNICIPAL: $0 conductor, $500 COP fijos despachador
     if (subrolNormalizado === 'conductor_intermunicipal' || esIntermunicipal) {
         return {
             comisionConductor: 0,
-            comisionDespachador: despachadorId ? 500 : 0
+            comisionDespachador: despachadorId ? 500 : 0,
+            categoriaComision: despachadorId ? 'FIJO_500' : null
         };
     }
 
@@ -42,7 +41,8 @@ export const calcularComisionPorSubrol = (subrol, tarifa, esIntermunicipal = fal
     if (subrolNormalizado === 'motocarga') {
         return {
             comisionConductor: 500,
-            comisionDespachador: 0
+            comisionDespachador: 0,
+            categoriaComision: 'FIJO_500'
         };
     }
 
@@ -50,7 +50,8 @@ export const calcularComisionPorSubrol = (subrol, tarifa, esIntermunicipal = fal
     const comisionCalculada = Math.round(tarifaNumerica * 0.10);
     return {
         comisionConductor: comisionCalculada,
-        comisionDespachador: 0
+        comisionDespachador: 0,
+        categoriaComision: 'PORCENTAJE_10'
     };
 };
 
@@ -64,12 +65,7 @@ export const calcularComision = (valorReferencia) => {
 
 /**
  * 🛡️ PROCESAMIENTO ACID TRANSACCIONAL PARA PAGOS CON WALLET
- * Modela el flujo contable atómico:
- *   1. Débito a la Billetera del Pasajero (Tarifa completa)
- *   2. Abono a la Billetera del Conductor (Tarifa completa)
- *   3. Cobro de Comisión al Conductor (Según matriz por subrol)
- *   4. Cobro de Comisión al Despachador (Si aplica por viaje intermunicipal asignado)
- *   5. Registro inmutable en HistorialSaldo para auditoría contable
+ * Modela el flujo contable atómico respetando una sesión externa inyectada (si existe).
  */
 export const procesarPagoWalletTransaccional = async ({
     viajeId,
@@ -78,19 +74,23 @@ export const procesarPagoWalletTransaccional = async ({
     despachadorId = null,
     tarifa,
     subrolConductor,
-    esIntermunicipal = false
+    esIntermunicipal = false,
+    session = null
 }) => {
     const tarifaMonto = Number(tarifa);
     if (isNaN(tarifaMonto) || tarifaMonto <= 0) {
         throw new Error('⚠️ La tarifa del viaje debe ser un monto numérico positivo.');
     }
 
-    const session = await mongoose.startSession();
-    session.startTransaction();
+    const esSesionPropia = !session;
+    const sessionActiva = session || await mongoose.startSession();
+    if (esSesionPropia) {
+        sessionActiva.startTransaction();
+    }
 
     try {
-        // 1. VALIDAR Y DEBITAR PASAJERO
-        const pasajero = await Pasajero.findById(pasajeroId).session(session);
+        // 1. VALIDAR Y DEBITAR PASAJERO (tipo: 'pago_viaje', NO 'descuento_comision')
+        const pasajero = await Pasajero.findById(pasajeroId).session(sessionActiva);
         if (!pasajero) {
             throw new Error(`⚠️ Pasajero con ID ${pasajeroId} no encontrado.`);
         }
@@ -102,22 +102,22 @@ export const procesarPagoWalletTransaccional = async ({
 
         const nuevoSaldoPasajero = saldoPasajeroActual - tarifaMonto;
         pasajero.saldo = nuevoSaldoPasajero;
-        await pasajero.save({ session });
+        await pasajero.save({ session: sessionActiva });
 
         await HistorialSaldo.create([{
             entidadId: pasajero._id,
             tipoEntidad: 'Usuario',
             viajeId,
-            tipo: 'descuento_comision',
+            tipo: 'pago_viaje',
             monto: tarifaMonto,
             saldoAnterior: saldoPasajeroActual,
             saldoNuevo: nuevoSaldoPasajero,
             procesadoPor: 'SISTEMA_WALLET',
             descripcion: `Pago de viaje #${viajeId} descontado de billetera.`
-        }], { session });
+        }], { session: sessionActiva });
 
         // 2. VALIDAR Y ABONAR CONDUCTOR (Tarifa Completa)
-        const conductor = await Conductor.findById(conductorId).session(session);
+        const conductor = await Conductor.findById(conductorId).session(sessionActiva);
         if (!conductor) {
             throw new Error(`⚠️ Conductor con ID ${conductorId} no encontrado.`);
         }
@@ -136,11 +136,12 @@ export const procesarPagoWalletTransaccional = async ({
             saldoNuevo: saldoConductorAcumulado,
             procesadoPor: 'SISTEMA_WALLET',
             descripcion: `Abono por tarifa cobrada en viaje #${viajeId}.`
-        }], { session });
+        }], { session: sessionActiva });
 
         // 3. MATRIZ DE COMISIONES Y DEDUCCIONES ATÓMICAS
-        const { comisionConductor, comisionDespachador } = calcularComisionPorSubrol(
-            subrolConductor || conductor.subrol,
+        const subrolEfectivo = subrolConductor || conductor.subrol;
+        const { comisionConductor, comisionDespachador, categoriaComision } = calcularComisionPorSubrol(
+            subrolEfectivo,
             tarifaMonto,
             esIntermunicipal,
             despachadorId
@@ -157,64 +158,71 @@ export const procesarPagoWalletTransaccional = async ({
                 conductorId: conductor._id,
                 viajeId,
                 tipo: 'descuento_comision',
+                categoriaComision,
+                tipoServicio: String(subrolEfectivo || 'mototaxi').toLowerCase(),
                 monto: comisionConductor,
                 saldoAnterior: saldoConductorPreComision,
                 saldoNuevo: saldoConductorAcumulado,
                 procesadoPor: 'SISTEMA_WALLET',
-                descripcion: `Cobro de comisión por viaje #${viajeId} (Subrol: ${subrolConductor || conductor.subrol}).`
-            }], { session });
+                descripcion: `Cobro de comisión por viaje #${viajeId} (Subrol: ${subrolEfectivo}).`
+            }], { session: sessionActiva });
         }
 
         conductor.saldo = saldoConductorAcumulado;
-        await conductor.save({ session });
+        await conductor.save({ session: sessionActiva });
 
-        // 4. DEDUCCIÓN A DESPACHADOR (Servicios Intermunicipales asignados)
+        // 4. DEDUCCIÓN A DESPACHADOR (Servicios Intermunicipales asignados: $500 COP)
         if (comisionDespachador > 0 && despachadorId) {
-            const despachador = await Usuario.findById(despachadorId).session(session);
+            const despachador = await Usuario.findById(despachadorId).session(sessionActiva);
             if (despachador) {
                 const saldoDespachadorActual = Number(despachador.saldo) || 0;
                 const nuevoSaldoDespachador = Math.max(0, saldoDespachadorActual - comisionDespachador);
                 despachador.saldo = nuevoSaldoDespachador;
-                await despachador.save({ session });
+                await despachador.save({ session: sessionActiva });
 
                 await HistorialSaldo.create([{
                     entidadId: despachador._id,
                     tipoEntidad: 'Usuario',
                     viajeId,
                     tipo: 'descuento_comision',
+                    categoriaComision: 'FIJO_500',
+                    tipoServicio: 'despachador',
                     monto: comisionDespachador,
                     saldoAnterior: saldoDespachadorActual,
                     saldoNuevo: nuevoSaldoDespachador,
                     procesadoPor: 'SISTEMA_WALLET',
                     descripcion: `Comisión de asignación de viaje intermunicipal #${viajeId}.`
-                }], { session });
+                }], { session: sessionActiva });
             }
         }
 
-        await session.commitTransaction();
-        session.endSession();
+        if (esSesionPropia) {
+            await sessionActiva.commitTransaction();
+            sessionActiva.endSession();
+        }
 
         return {
             exito: true,
             tarifa: tarifaMonto,
             comisionConductor,
             comisionDespachador,
+            categoriaComision,
             saldoFinalPasajero: nuevoSaldoPasajero,
             saldoFinalConductor: saldoConductorAcumulado
         };
     } catch (error) {
-        await session.abortTransaction();
-        session.endSession();
+        if (esSesionPropia) {
+            if (sessionActiva.inTransaction()) {
+                await sessionActiva.abortTransaction();
+            }
+            sessionActiva.endSession();
+        }
         throw error;
     }
 };
 
 /**
  * ⚡ FINALIZACIÓN TRANSACCIONAL ATÓMICA DE VIAJES Y SINCRONIZACIÓN DE SALDOS
- * Garantiza la coherencia contable al concluir un servicio:
- *  - En pago con SALDO/WALLET: Débito atómico a pasajero, abono a conductor y cobro de comisión.
- *  - En pago EFECTIVO: Débito atómico de la comisión en la billetera del conductor.
- *  - Actualización atómica de estado del viaje a FINALIZADO y registro en HistorialSaldo.
  */
 export const finalizarViajeTransaccional = async ({
     viajeId,
@@ -268,7 +276,7 @@ export const finalizarViajeTransaccional = async ({
         }
 
         const subrolEfectivo = subrolConductor || conductorDoc.subrol;
-        const { comisionConductor, comisionDespachador } = calcularComisionPorSubrol(
+        const { comisionConductor, comisionDespachador, categoriaComision } = calcularComisionPorSubrol(
             subrolEfectivo,
             tarifaMonto,
             esIntermunicipal,
@@ -309,7 +317,7 @@ export const finalizarViajeTransaccional = async ({
                 entidadId: pasajeroDoc._id,
                 tipoEntidad: 'Usuario',
                 viajeId,
-                tipo: 'descuento_comision',
+                tipo: 'pago_viaje',
                 monto: tarifaMonto,
                 saldoAnterior: saldoPasajeroActual,
                 saldoNuevo: saldoPasajeroNuevo,
@@ -346,6 +354,8 @@ export const finalizarViajeTransaccional = async ({
                 conductorId: conductorDoc._id,
                 viajeId,
                 tipo: 'descuento_comision',
+                categoriaComision,
+                tipoServicio: String(subrolEfectivo || 'mototaxi').toLowerCase(),
                 monto: comisionConductor,
                 saldoAnterior: saldoPreComision,
                 saldoNuevo: saldoConductorNuevo,
@@ -380,6 +390,8 @@ export const finalizarViajeTransaccional = async ({
                     tipoEntidad: 'Usuario',
                     viajeId,
                     tipo: 'descuento_comision',
+                    categoriaComision: 'FIJO_500',
+                    tipoServicio: 'despachador',
                     monto: comisionDespachador,
                     saldoAnterior: saldoDespActual,
                     saldoNuevo: saldoDespNuevo,
@@ -392,7 +404,9 @@ export const finalizarViajeTransaccional = async ({
         // 4. ACTUALIZACIÓN FINAL DE DOCUMENTO VIAJE
         if (viajeDoc) {
             viajeDoc.estado = 'FINALIZADO';
-            viajeDoc.montoComision = comisionConductor;
+            viajeDoc.montoComision = comisionConductor || comisionDespachador;
+            viajeDoc.comisionCobrada = comisionConductor || comisionDespachador;
+            viajeDoc.tipoComision = categoriaComision;
             viajeDoc.metodoPago = metodoPagoLimpio;
             viajeDoc.montoFinal = tarifaMonto;
             viajeDoc.fechaFinalizacion = new Date();
@@ -410,6 +424,7 @@ export const finalizarViajeTransaccional = async ({
             metodoPago: metodoPagoLimpio,
             comisionConductor,
             comisionDespachador,
+            categoriaComision,
             saldoFinalPasajero: saldoPasajeroNuevo,
             saldoFinalConductor: saldoConductorNuevo
         };

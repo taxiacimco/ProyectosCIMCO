@@ -1,9 +1,9 @@
-// Versión Arquitectura: V2.7 - Desduplicación de Índices Simples para Optimización de Memoria RAM
+// Versión Arquitectura: V2.8 - Trazabilidad Financiera Opcional (comisionCobrada, tipoComision)
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\models\Viaje.js
  * Misión: Esquema de transacciones de despacho logístico con referencias cruzadas indexadas por Subpath Imports.
- * Ajuste V2.7: Remoción de índices simples redundantes (pasajeroId, conductorId, estado) para liberar memoria RAM
- * y reducir latencia de escritura en MongoDB Atlas, al estar ya cubiertos por los índices compuestos de alta concurrencia.
+ * Ajuste V2.8: Incorporación de campos opcionales comisionCobrada y tipoComision para auditoría exacta
+ * de ganancias de TAXIA (10% o $500 COP) desde cada viaje finalizado, preservando la desduplicación de índices V2.7.
  */
 
 import mongoose from 'mongoose';
@@ -52,6 +52,16 @@ const ViajeSchema = new mongoose.Schema({
     tarifa: {
         type: Number,
         required: [true, 'La tarifa base del servicio es requerida para retrocompatibilidad con el bus.']
+    },
+    // 📊 TRAZABILIDAD FINANCIERA TAXIA (Opcional para retrocompatibilidad con viajes históricos)
+    comisionCobrada: {
+        type: Number,
+        default: null
+    },
+    tipoComision: {
+        type: String,
+        enum: ['PORCENTAJE_10', 'FIJO_500', null],
+        default: null
     },
     // 🚦 ESTADO DEL DESPACHO DE ALTO TRÁFICO
     estado: {

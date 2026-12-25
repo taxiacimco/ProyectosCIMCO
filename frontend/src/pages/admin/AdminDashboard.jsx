@@ -1,8 +1,9 @@
-// Versión Arquitectura: V15.2 - Eliminación de new Map() para inmune minificación Vite y Consolidación ($131.000 COP)
+// Versión Arquitectura: V15.3 - Integración de CajaTaxia (/api/caja/resumen), Separación de Capitales y Comisiones (10% + $500)
 /**
- * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\pages\admin\AdminDashboard.jsx
- * Misión: Consola gerencial principal con cálculo unificado de Capital Circulante multi-colección (usuarios + pasajeros + conductores),
- *         sincronización instantánea vía Socket.io ante recargas en Billeteras y cancelación segura de peticiones con AbortController.
+ * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\admin\AdminDashboard.jsx
+ * Misión: Consola gerencial principal con separación contable (Pasajeros/Oficina vs Flota Conductores),
+ *         comisiones consolidadas (10% + $500), Balance Neto de Caja TAXIA, sincronización instantánea
+ *         vía Socket.io y cancelación segura de peticiones con AbortController.
  * UI Standard: CIMCO-UI V9.3 Pure Glassmorphism.
  */
 
@@ -25,6 +26,7 @@ const ListaOperadores = lazy(() => import('@/components/admin/ListaOperadores'))
 const GestionBilleteras = lazy(() => import('@/components/admin/GestionBilleteras'));
 const DirectorioGlobal = lazy(() => import('@/components/admin/DirectorioGlobal'));
 const GestionAdmins = lazy(() => import('@/components/admin/GestionAdmins'));
+const CajaTaxia = lazy(() => import('@/components/admin/CajaTaxia'));
 
 // 🛡️ MATRIZ DE NAVEGACIÓN CORPORATIVA (Módulos Tácticos y Alias Polimórficos)
 const TABS_CONFIG = [
@@ -35,6 +37,7 @@ const TABS_CONFIG = [
     { id: 'admins', label: 'Credenciales Oficina', icon: KeyRound, restricted: true, aliases: ['credenciales'] },
     { id: 'qr', label: 'Matriz QR', icon: QrCode, restricted: true, aliases: ['matriz-qr'] },
     { id: 'billeteras', label: 'Billeteras', icon: Wallet, restricted: true },
+    { id: 'caja', label: 'Caja / Gastos', icon: Receipt, restricted: true, aliases: ['gastos', 'finanzas'] },
 ];
 
 // 💰 RESOLUCIÓN CANÓNICA DE SALDO UNIFICADO (Compatible con usuarios, pasajeros y conductores)
@@ -126,7 +129,12 @@ const AdminDashboard = () => {
         flotaOnline: 0,
         viajes: 3,
         comisiones: 0,
+        comisiones10Porciento: 0,
+        comisiones500Fijos: 0,
         capitalCirculante: 0,
+        capitalPasajerosOficina: 0,
+        capitalFlotaConductores: 0,
+        balanceNetoCajaTaxia: 0,
         credenciales: 2
     });
 
@@ -149,7 +157,7 @@ const AdminDashboard = () => {
         return token || '';
     }, [user?.token]);
 
-    // 📡 FUNCIÓN UNIFICADA DE SINCRONIZACIÓN DE MÉTRICAS (usuarios + pasajeros + conductores)
+    // 📡 FUNCIÓN UNIFICADA DE SINCRONIZACIÓN DE MÉTRICAS (/api/caja/resumen + usuarios + fallback)
     const cargarMetricasConsolidadas = useCallback(async (signal = null) => {
         try {
             const cleanBaseUrl = getApiBaseUrl();
@@ -162,8 +170,9 @@ const AdminDashboard = () => {
                 ...(token ? { 'Authorization': `Bearer ${token}` } : {})
             };
 
-            const [resUsers, resDirectorio, resCapital] = await Promise.allSettled([
+            const [resUsers, resCajaResumen, resDirectorio, resCapital] = await Promise.allSettled([
                 fetch(`${cleanBaseUrl}/api/admin/usuarios`, { headers, signal }),
+                fetch(`${cleanBaseUrl}/api/caja/resumen`, { headers, signal }),
                 fetch(`${cleanBaseUrl}/api/usuarios/directorio-global`, { headers, signal }),
                 fetch(`${cleanBaseUrl}/api/conductores/metricas/capital-circulante`, { headers, signal })
             ]);
@@ -173,6 +182,7 @@ const AdminDashboard = () => {
             let totalUsers = null;
             let totalCreds = null;
             let capitalUnificado = null;
+            let cajaData = null;
 
             // 1. Conteo de usuarios base y credenciales administrativas
             if (resUsers.status === 'fulfilled' && resUsers.value?.ok) {
@@ -190,8 +200,23 @@ const AdminDashboard = () => {
                 }
             }
 
-            // 2. Cálculo exacto de Capital Circulante desde el Directorio Global unificado (usuarios + pasajeros + conductores)
-            if (resDirectorio.status === 'fulfilled' && resDirectorio.value?.ok) {
+            // 2. Resumen financiero oficial desde /api/caja/resumen
+            if (resCajaResumen.status === 'fulfilled' && resCajaResumen.value?.ok) {
+                try {
+                    const dataCaja = await resCajaResumen.value.json();
+                    if (dataCaja?.success && dataCaja?.data) {
+                        cajaData = dataCaja.data;
+                        capitalUnificado =
+                            Number(cajaData.capitalPasajerosOficina || 0) +
+                            Number(cajaData.capitalFlotaConductores || 0);
+                    }
+                } catch (parseCajaErr) {
+                    console.warn('⚠️ Error parseando /api/caja/resumen:', parseCajaErr);
+                }
+            }
+
+            // 3. Fallback de Capital Circulante desde directorio-global si /api/caja/resumen no respondió
+            if (capitalUnificado === null && resDirectorio.status === 'fulfilled' && resDirectorio.value?.ok) {
                 try {
                     const dataDir = await resDirectorio.value.json();
                     const actoresRaw = Array.isArray(dataDir)
@@ -222,7 +247,7 @@ const AdminDashboard = () => {
                 }
             }
 
-            // 3. Fallback al endpoint de métricas de conductores si directorio-global no respondió
+            // 4. Fallback al endpoint de métricas de conductores si los anteriores no respondieron
             if (capitalUnificado === null && resCapital.status === 'fulfilled' && resCapital.value?.ok) {
                 try {
                     const dataCap = await resCapital.value.json();
@@ -243,7 +268,15 @@ const AdminDashboard = () => {
                     ...prev,
                     ...(totalUsers !== null && { usuarios: totalUsers }),
                     ...(totalCreds !== null && { credenciales: totalCreds }),
-                    ...(capitalUnificado !== null && { capitalCirculante: capitalUnificado })
+                    ...(capitalUnificado !== null && { capitalCirculante: capitalUnificado }),
+                    ...(cajaData && {
+                        capitalPasajerosOficina: Number(cajaData.capitalPasajerosOficina || 0),
+                        capitalFlotaConductores: Number(cajaData.capitalFlotaConductores || 0),
+                        comisiones: Number(cajaData.totalComisiones || 0),
+                        comisiones10Porciento: Number(cajaData.comisiones10Porciento || 0),
+                        comisiones500Fijos: Number(cajaData.comisiones500Fijos || 0),
+                        balanceNetoCajaTaxia: Number(cajaData.balanceNetoCajaTaxia || 0)
+                    })
                 }));
             }
         } catch (err) {
@@ -263,7 +296,7 @@ const AdminDashboard = () => {
         };
     }, [pestanaActiva, cargarMetricasConsolidadas]);
 
-    // ⚡ ESCUCHA EN TIEMPO REAL (SOCKET.IO): Actualiza Capital Circulante al instante al recargar en Billeteras
+    // ⚡ ESCUCHA EN TIEMPO REAL (SOCKET.IO): Actualiza Capitales, Comisiones y Caja al instante
     useEffect(() => {
         const cleanBaseUrl = getApiBaseUrl();
         const socket = crearConexionSocketSegura(cleanBaseUrl);
@@ -278,12 +311,14 @@ const AdminDashboard = () => {
         socket.on('admin_saldo_usuario_actualizado', handleActualizacionFinanciera);
         socket.on('saldo_actualizado', handleActualizacionFinanciera);
         socket.on('admin_capital_actualizado', handleActualizacionFinanciera);
+        socket.on('admin_caja_actualizada', handleActualizacionFinanciera);
 
         return () => {
             try {
                 socket.off('admin_saldo_usuario_actualizado', handleActualizacionFinanciera);
                 socket.off('saldo_actualizado', handleActualizacionFinanciera);
                 socket.off('admin_capital_actualizado', handleActualizacionFinanciera);
+                socket.off('admin_caja_actualizada', handleActualizacionFinanciera);
                 socket.disconnect();
             } catch {
                 // Limpieza silenciosa
@@ -429,7 +464,7 @@ const AdminDashboard = () => {
                                 </div>
                             </div>
 
-                            {/* BANNER DE MÉTRICAS CLAVE */}
+                            {/* BANNER DE MÉTRICAS CLAVE (CAPITALES SEPARADOS + COMISIONES + BALANCE NETO) */}
                             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
                                 <div className="backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-4 shadow-xl">
                                     <span className="text-[9px] text-zinc-500 uppercase font-bold block mb-1">Usuarios</span>
@@ -437,33 +472,37 @@ const AdminDashboard = () => {
                                     <span className="text-[9px] text-zinc-600 uppercase">Pasajeros Base</span>
                                 </div>
 
-                                <div className="backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-4 shadow-xl">
-                                    <span className="text-[9px] text-zinc-500 uppercase font-bold block mb-1 text-emerald-400">Flota Online</span>
-                                    <p className="text-xl font-black text-emerald-400">{metrics.flotaOnline}</p>
-                                    <span className="text-[9px] text-zinc-600 uppercase">Operarios Activos</span>
+                                <div className="backdrop-blur-md bg-[#121214]/80 border border-cyan-500/20 rounded-2xl p-4 shadow-xl">
+                                    <span className="text-[9px] text-cyan-400 uppercase font-bold block mb-1">Pasaj. / Oficina</span>
+                                    <p className="text-xl font-black text-cyan-400">${metrics.capitalPasajerosOficina.toLocaleString('es-CO')}</p>
+                                    <span className="text-[9px] text-zinc-600 uppercase">Capital Clientes</span>
                                 </div>
 
-                                <div className="backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-4 shadow-xl">
-                                    <span className="text-[9px] text-zinc-500 uppercase font-bold block mb-1">Viajes</span>
-                                    <p className="text-xl font-black text-white">{metrics.viajes}</p>
-                                    <span className="text-[9px] text-zinc-600 uppercase">Historial Total</span>
+                                <div className="backdrop-blur-md bg-[#121214]/80 border border-indigo-500/20 rounded-2xl p-4 shadow-xl">
+                                    <span className="text-[9px] text-indigo-400 uppercase font-bold block mb-1">Flota Conduct.</span>
+                                    <p className="text-xl font-black text-indigo-400">${metrics.capitalFlotaConductores.toLocaleString('es-CO')}</p>
+                                    <span className="text-[9px] text-zinc-600 uppercase">Saldo Operativo</span>
                                 </div>
 
-                                <div className="backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-4 shadow-xl">
+                                <div className="backdrop-blur-md bg-[#121214]/80 border border-amber-500/20 rounded-2xl p-4 shadow-xl">
                                     <span className="text-[9px] text-amber-400 uppercase font-bold block mb-1">Comisiones</span>
                                     <p className="text-xl font-black text-amber-400">${metrics.comisiones.toLocaleString('es-CO')}</p>
-                                    <span className="text-[9px] text-zinc-600 uppercase">Retención 10%</span>
+                                    <span className="text-[9px] text-zinc-500 uppercase block truncate">
+                                        10%: ${metrics.comisiones10Porciento.toLocaleString('es-CO')} · $500: ${metrics.comisiones500Fijos.toLocaleString('es-CO')}
+                                    </span>
+                                </div>
+
+                                <div className="backdrop-blur-md bg-[#121214]/80 border border-emerald-500/20 rounded-2xl p-4 shadow-xl">
+                                    <span className="text-[9px] text-emerald-400 uppercase font-bold block mb-1">Balance Caja</span>
+                                    <p className={`text-xl font-black ${metrics.balanceNetoCajaTaxia >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                        ${metrics.balanceNetoCajaTaxia.toLocaleString('es-CO')}
+                                    </p>
+                                    <span className="text-[9px] text-zinc-600 uppercase">Neto TAXIA</span>
                                 </div>
 
                                 <div className="backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-4 shadow-xl">
-                                    <span className="text-[9px] text-cyan-400 uppercase font-bold block mb-1">Capital Circ.</span>
-                                    <p className="text-xl font-black text-cyan-400">${metrics.capitalCirculante.toLocaleString('es-CO')}</p>
-                                    <span className="text-[9px] text-zinc-600 uppercase">Saldos MongoDB</span>
-                                </div>
-
-                                <div className="backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-4 shadow-xl">
-                                    <span className="text-[9px] text-indigo-400 uppercase font-bold block mb-1">Credenciales</span>
-                                    <p className="text-xl font-black text-indigo-400">{metrics.credenciales}</p>
+                                    <span className="text-[9px] text-zinc-400 uppercase font-bold block mb-1">Credenciales</span>
+                                    <p className="text-xl font-black text-white">{metrics.credenciales}</p>
                                     <span className="text-[9px] text-zinc-600 uppercase">Admins / Oficinas</span>
                                 </div>
                             </div>
@@ -508,19 +547,19 @@ const AdminDashboard = () => {
                                         </p>
                                     </div>
 
-                                    {/* TARJETA 3: AUDITORÍA HÍBRIDA DE SALDOS */}
+                                    {/* TARJETA 3: LIBRO DE CAJA & GASTOS TAXIA */}
                                     <div 
-                                        onClick={() => cambiarPestana('billeteras')}
+                                        onClick={() => cambiarPestana('caja')}
                                         className="backdrop-blur-md bg-[#121214]/80 hover:bg-zinc-900/90 border border-white/5 hover:border-emerald-500/40 rounded-2xl p-5 shadow-2xl transition-all cursor-pointer group"
                                     >
                                         <div className="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-3 group-hover:scale-110 transition-transform">
                                             <Receipt className="w-5 h-5" />
                                         </div>
                                         <h4 className="font-bold text-white text-sm uppercase tracking-wider mb-1 group-hover:text-emerald-400 transition-colors">
-                                            Auditoría Híbrida de Saldos
+                                            Caja, Comisiones & Gastos TAXIA
                                         </h4>
                                         <p className="text-[10px] text-zinc-400 uppercase leading-relaxed">
-                                            Aprobación de recargas manuales
+                                            Entradas, salidas operativas y exportación CSV
                                         </p>
                                     </div>
 
@@ -533,7 +572,7 @@ const AdminDashboard = () => {
                                 <div className="space-y-1 text-[11px] font-mono">
                                     <p className="text-cyan-400"><span className="text-zinc-600">[CIMCO-NUCLEO]</span> Bus de datos en escucha activa.</p>
                                     <p className="text-emerald-400"><span className="text-zinc-600">[CIMCO-AUTH]</span> Sesión autorizada polimórficamente.</p>
-                                    <p className="text-amber-400"><span className="text-zinc-600">[CIMCO-REST-API]</span> Sincronización de Capital Circulante y Credenciales verificada con MongoDB Atlas.</p>
+                                    <p className="text-amber-400"><span className="text-zinc-600">[CIMCO-REST-API]</span> Sincronización de /api/caja/resumen y Credenciales verificada con MongoDB Atlas.</p>
                                 </div>
                             </div>
 
@@ -585,6 +624,16 @@ const AdminDashboard = () => {
                             </div>
                         ) : (
                             <BloqueoSeguridad modulo="Gestión de Billeteras Corporativas" />
+                        )
+                    )}
+
+                    {pestanaActiva === 'caja' && (
+                        tieneAccesoFinanciero ? (
+                            <div className="animate-in fade-in duration-300">
+                                <CajaTaxia />
+                            </div>
+                        ) : (
+                            <BloqueoSeguridad modulo="Libro de Caja y Gastos TAXIA" />
                         )
                     )}
                 </Suspense>

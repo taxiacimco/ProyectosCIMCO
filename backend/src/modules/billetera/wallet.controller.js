@@ -1,4 +1,4 @@
-// Versión Arquitectura: V4.0 - Persistencia ACID de X-Idempotency-Key, Sincronización Unificada concepto/motivo y Cascada Robusta
+// Versión Arquitectura: V4.2 - Incorporación de transferirSaldo con aislamiento ACID, idempotencia y Socket.io en tiempo real
 /**
  * Ubicación: backend/src/modules/billetera/wallet.controller.js
  * Misión: Controlador integral de billetera bajo sintaxis ES Modules nativa con transacciones atómicas ACID
@@ -402,17 +402,22 @@ export const recargarSaldo = async (req, res) => {
                 tipoEntidad: coleccionOrigen === 'conductores' ? 'Conductor' : 'Usuario',
                 targetMongoId: targetDoc._id,
                 coleccionOrigen,
+                tipo: 'recarga_manual',
                 tipoOperacion: 'RECARGA',
                 monto: montoNumerico,
                 saldoAnterior,
                 saldoNuevo,
                 metodoPago,
                 motivo,
+                concepto: motivo,
+                descripcion: motivo,
+                procesadoPor: ejecutadoPor,
                 ejecutadoPor,
                 rolEjecutor,
                 estadoOperativoResultante: nuevoEstadoOperativo,
                 fecha: new Date(),
-                createdAt: new Date()
+                createdAt: new Date(),
+                updatedAt: new Date()
             };
 
             await db.collection('historialsaldos').insertOne(registroHistorial, { session });
@@ -509,6 +514,8 @@ export const debitarSaldo = async (req, res) => {
         const montoInput = req.body?.monto || req.body?.montoDebito;
         const montoNumerico = Math.round(Number(montoInput));
         const motivo = req.body?.concepto || req.body?.motivo || 'Débito / Cobro de comisión de billetera';
+        const categoriaComision = req.body?.categoriaComision || null;
+        const tipoServicio = req.body?.tipoServicio ? String(req.body.tipoServicio).toLowerCase().trim() : null;
         const ejecutadoPor = req.user?.id || req.user?.uid || 'SISTEMA_DEBITOS';
         const rolEjecutor = req.user?.rol || req.user?.role || 'SISTEMA';
         const idempotencyKey = (req.idempotencyKey || req.headers?.['x-idempotency-key'] || '').toString().trim() || null;
@@ -633,16 +640,23 @@ export const debitarSaldo = async (req, res) => {
                 tipoEntidad: coleccionOrigen === 'conductores' ? 'Conductor' : 'Usuario',
                 targetMongoId: targetDoc._id,
                 coleccionOrigen,
+                tipo: 'descuento_comision',
                 tipoOperacion: 'DEBITO',
+                categoriaComision,
+                tipoServicio,
                 monto: montoNumerico,
                 saldoAnterior,
                 saldoNuevo,
                 motivo,
+                concepto: motivo,
+                descripcion: motivo,
+                procesadoPor: ejecutadoPor,
                 ejecutadoPor,
                 rolEjecutor,
                 estadoOperativoResultante: nuevoEstadoOperativo,
                 fecha: new Date(),
-                createdAt: new Date()
+                createdAt: new Date(),
+                updatedAt: new Date()
             };
 
             await db.collection('historialsaldos').insertOne(registroHistorial, { session });
@@ -749,6 +763,8 @@ export const gestionarSaldoManual = async (req, res) => {
         const targetUserId = req.body?.targetUserId || req.body?.usuarioId || req.body?.id || req.query?.targetUserId || req.query?.usuarioId || req.query?.id;
         const { tipoOperacion, monto } = req.body || {};
         const motivoFinal = (req.body?.concepto || req.body?.motivo || 'Ajuste manual de saldo por administración').toString().trim();
+        const categoriaComision = req.body?.categoriaComision || null;
+        const tipoServicio = req.body?.tipoServicio ? String(req.body.tipoServicio).toLowerCase().trim() : null;
         const idempotencyKey = (req.idempotencyKey || req.headers?.['x-idempotency-key'] || '').toString().trim() || null;
 
         if (!targetUserId) {
@@ -881,17 +897,23 @@ export const gestionarSaldoManual = async (req, res) => {
                 tipoEntidad: coleccionOrigen === 'conductores' ? 'Conductor' : 'Usuario',
                 targetMongoId: targetDoc._id,
                 coleccionOrigen,
+                tipo: esRecarga ? 'recarga_manual' : 'descuento_comision',
                 tipoOperacion: tipoOperacion.toUpperCase(),
+                categoriaComision: !esRecarga ? categoriaComision : null,
+                tipoServicio,
                 monto: montoNumerico,
                 saldoAnterior,
                 saldoNuevo,
                 motivo: motivoFinal,
                 concepto: motivoFinal,
+                descripcion: motivoFinal,
+                procesadoPor: adminId,
                 ejecutadoPor: adminId,
                 rolEjecutor: adminRol,
                 estadoOperativoResultante: nuevoEstadoOperativo,
                 fecha: new Date(),
-                createdAt: new Date()
+                createdAt: new Date(),
+                updatedAt: new Date()
             };
 
             await db.collection('historialsaldos').insertOne(registroHistorial, { session });
@@ -1010,11 +1032,231 @@ export const gestionarSaldoManual = async (req, res) => {
     }
 };
 
+/**
+ * Transferencia de saldo entre usuarios del ecosistema con aislamiento ACID e idempotencia opcional.
+ * Compatible con walletService.transferir({ destinatarioId, monto, concepto }).
+ */
+export const transferirSaldo = async (req, res) => {
+    const session = await mongoose.startSession();
+    try {
+        const origenUserId = req.user?.id || req.user?.uid;
+        const destinatarioId = (req.body?.destinatarioId || req.body?.targetUserId || '').toString().trim();
+        const montoNumerico = Math.round(Number(req.body?.monto));
+        const motivo = (req.body?.concepto || req.body?.motivo || 'Transferencia de saldo entre billeteras').toString().trim();
+        const idempotencyKey = (req.idempotencyKey || req.headers?.['x-idempotency-key'] || '').toString().trim() || null;
+
+        if (!origenUserId) {
+            return res.status(401).json({ success: false, message: 'Usuario autenticado no identificado.' });
+        }
+        if (!destinatarioId) {
+            return res.status(400).json({ success: false, message: 'El ID del destinatario es obligatorio.' });
+        }
+        if (origenUserId === destinatarioId) {
+            return res.status(400).json({ success: false, message: 'No puedes transferirte saldo a tu propia cuenta.' });
+        }
+        if (!Number.isFinite(montoNumerico) || montoNumerico <= 0) {
+            return res.status(400).json({ success: false, message: 'El monto a transferir debe ser un entero positivo mayor a $0 COP.' });
+        }
+
+        const db = mongoose.connection.db;
+        await asegurarIndiceIdempotencia(db);
+
+        let resultado = null;
+        let esDuplicadaIdempotente = false;
+
+        await session.withTransaction(async () => {
+            if (!db) {
+                const err = new Error('Base de datos no inicializada.');
+                err.statusCode = 503;
+                throw err;
+            }
+
+            if (idempotencyKey) {
+                const txExistente = await db.collection('historialsaldos').findOne({ idempotencyKey }, { session });
+                if (txExistente) {
+                    esDuplicadaIdempotente = true;
+                    resultado = {
+                        transaccionId: txExistente._id.toString(),
+                        saldoNuevoOrigen: txExistente.saldoNuevo,
+                        monto: txExistente.monto
+                    };
+                    return;
+                }
+            }
+
+            const buildFilter = (id) => mongoose.Types.ObjectId.isValid(id)
+                ? { $or: [{ uid: id }, { _id: new mongoose.Types.ObjectId(id) }] }
+                : { uid: id };
+
+            const colecciones = ['conductores', 'despachadores', 'pasajeros', 'usuarios'];
+
+            const localizarDoc = async (id) => {
+                const filtro = buildFilter(id);
+                for (const colName of colecciones) {
+                    const doc = await db.collection(colName).findOne(filtro, { session });
+                    if (doc) return { doc, colName };
+                }
+                return null;
+            };
+
+            const origen = await localizarDoc(origenUserId);
+            if (!origen) {
+                const err = new Error('Cuenta de origen no encontrada.');
+                err.statusCode = 404;
+                throw err;
+            }
+
+            const destino = await localizarDoc(destinatarioId);
+            if (!destino) {
+                const err = new Error('Cuenta de destino no encontrada.');
+                err.statusCode = 404;
+                throw err;
+            }
+
+            const saldoOrigenAnt = Math.round(Number(origen.doc.saldo ?? origen.doc.billetera?.saldo ?? 0));
+            const saldoOrigenNuevo = saldoOrigenAnt - montoNumerico;
+            if (saldoOrigenNuevo < 0) {
+                const err = new Error(`Fondos insuficientes. Saldo disponible: $${saldoOrigenAnt} COP.`);
+                err.statusCode = 400;
+                throw err;
+            }
+
+            const saldoDestinoAnt = Math.round(Number(destino.doc.saldo ?? destino.doc.billetera?.saldo ?? 0));
+            const saldoDestinoNuevo = saldoDestinoAnt + montoNumerico;
+
+            const actualizarEntidad = async ({ doc, colName }, saldoNuevo) => {
+                const nuevoEstado = calcularEstadoOperativo(colName, doc.rol || colName, saldoNuevo, doc.estadoOperativo);
+                const updateFields = { saldo: saldoNuevo, 'billetera.saldo': saldoNuevo, updatedAt: new Date() };
+                if (nuevoEstado) updateFields.estadoOperativo = nuevoEstado;
+
+                await db.collection(colName).updateOne({ _id: doc._id }, { $set: updateFields }, { session });
+                if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
+                    await db.collection('usuarios').updateMany(
+                        construirFiltroCascadaUsuarios(doc),
+                        { $set: updateFields },
+                        { session }
+                    );
+                }
+                return nuevoEstado;
+            };
+
+            const estadoOrigenNuevo = await actualizarEntidad(origen, saldoOrigenNuevo);
+            const estadoDestinoNuevo = await actualizarEntidad(destino, saldoDestinoNuevo);
+
+            const origenUid = origen.doc.uid || origen.doc._id.toString();
+            const destinoUid = destino.doc.uid || destino.doc._id.toString();
+            const txSalidaId = new mongoose.Types.ObjectId();
+            const txEntradaId = new mongoose.Types.ObjectId();
+            const ahora = new Date();
+
+            await db.collection('historialsaldos').insertMany([
+                {
+                    _id: txSalidaId,
+                    ...(idempotencyKey ? { idempotencyKey } : {}),
+                    usuarioId: origenUid,
+                    pasajeroId: origenUid,
+                    entidadId: origenUid,
+                    conductorId: origen.colName === 'conductores' ? origenUid : null,
+                    tipoEntidad: origen.colName === 'conductores' ? 'Conductor' : 'Usuario',
+                    coleccionOrigen: origen.colName,
+                    tipo: 'transferencia',
+                    tipoOperacion: 'TRANSFERENCIA',
+                    monto: montoNumerico,
+                    saldoAnterior: saldoOrigenAnt,
+                    saldoNuevo: saldoOrigenNuevo,
+                    motivo: `${motivo} (Enviado a ${destinoUid})`,
+                    concepto: motivo,
+                    descripcion: `${motivo} (Enviado a ${destinoUid})`,
+                    procesadoPor: origenUid,
+                    estadoOperativoResultante: estadoOrigenNuevo,
+                    fecha: ahora,
+                    createdAt: ahora,
+                    updatedAt: ahora
+                },
+                {
+                    _id: txEntradaId,
+                    usuarioId: destinoUid,
+                    pasajeroId: destinoUid,
+                    entidadId: destinoUid,
+                    conductorId: destino.colName === 'conductores' ? destinoUid : null,
+                    tipoEntidad: destino.colName === 'conductores' ? 'Conductor' : 'Usuario',
+                    coleccionOrigen: destino.colName,
+                    tipo: 'transferencia',
+                    tipoOperacion: 'TRANSFERENCIA',
+                    monto: montoNumerico,
+                    saldoAnterior: saldoDestinoAnt,
+                    saldoNuevo: saldoDestinoNuevo,
+                    motivo: `${motivo} (Recibido de ${origenUid})`,
+                    concepto: motivo,
+                    descripcion: `${motivo} (Recibido de ${origenUid})`,
+                    procesadoPor: origenUid,
+                    estadoOperativoResultante: estadoDestinoNuevo,
+                    fecha: ahora,
+                    createdAt: ahora,
+                    updatedAt: ahora
+                }
+            ], { session });
+
+            resultado = {
+                transaccionId: txSalidaId.toString(),
+                origenUid,
+                destinoUid,
+                saldoNuevoOrigen: saldoOrigenNuevo,
+                saldoNuevoDestino: saldoDestinoNuevo,
+                monto: montoNumerico
+            };
+        });
+
+        if (!esDuplicadaIdempotente && resultado) {
+            try {
+                const io = req.app?.get('io');
+                if (io) {
+                    emitirSaldoSocket(io, resultado.origenUid, {
+                        saldo: resultado.saldoNuevoOrigen,
+                        nuevoSaldo: resultado.saldoNuevoOrigen,
+                        tipoOperacion: 'TRANSFERENCIA',
+                        monto: montoNumerico,
+                        usuarioId: resultado.origenUid
+                    });
+                    emitirSaldoSocket(io, resultado.destinoUid, {
+                        saldo: resultado.saldoNuevoDestino,
+                        nuevoSaldo: resultado.saldoNuevoDestino,
+                        tipoOperacion: 'TRANSFERENCIA',
+                        monto: montoNumerico,
+                        usuarioId: resultado.destinoUid
+                    });
+                }
+            } catch (socketErr) {
+                console.warn('⚠️ [SOCKET-EMIT-WARNING]: Error emitiendo socket de transferencia:', socketErr?.message);
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            idempotentReplay: esDuplicadaIdempotente,
+            nuevoSaldo: resultado?.saldoNuevoOrigen ?? 0,
+            message: esDuplicadaIdempotente
+                ? 'Transferencia ya procesada previamente (idempotencia garantizada).'
+                : 'Transferencia realizada exitosamente.',
+            data: resultado
+        });
+    } catch (error) {
+        console.error('🚨 [TRANSFERIR-SALDO-ERROR]:', error);
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            message: error?.message || 'Error interno al procesar la transferencia.'
+        });
+    } finally {
+        await session.endSession();
+    }
+};
+
 export default {
     obtenerSaldo,
     obtenerHistorialMovimientos,
     actualizarSaldo,
     recargarSaldo,
     debitarSaldo,
-    gestionarSaldoManual
+    gestionarSaldoManual,
+    transferirSaldo
 };

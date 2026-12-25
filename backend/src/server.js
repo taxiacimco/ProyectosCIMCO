@@ -1,4 +1,4 @@
-// Versión Arquitectura: V21.0 - Blindaje Producción ACID, Seguridad Perimetral y Graceful Shutdown
+// Versión Arquitectura: V21.1 - Integración de Enrutador /api/caja (Libro de Caja y Gastos TAXIA)
 /**
  * Ubicación: backend/src/server.js
  * Misión: Orquestación segura del Nodo Central TAXIA CIMCO con validación estricta de entorno,
@@ -20,6 +20,7 @@ import usuarioRoutes from './modules/usuarios/usuario.routes.js';
 import pasajeroRoutes from './modules/pasajeros/pasajero.routes.js';
 import cooperativaRoutes from './modules/cooperativas/cooperativa.routes.js';
 import excelRoutes from './modules/excel/excel.routes.js';
+import cajaRoutes from './modules/caja/caja.routes.js';
 import * as walletModuleExternal from './modules/billetera/wallet.routes.js';
 import { inicializarSockets } from '#modules/sockets/socket.manager.js';
 
@@ -280,6 +281,7 @@ app.use('/api/billetera', (req, res, next) => {
 });
 
 app.use('/api/admin', adminRoutes);
+app.use('/api/caja', cajaRoutes);
 
 // ==================================================================
 // ⚡ INSTANCIACIÓN DE SOCKET.IO Y EXPOSICIÓN GLOBAL SEGURA

@@ -1,12 +1,10 @@
-// Versión Arquitectura: V3.2 - Incorporación de Campo 'pasajeroId', Sincronización Automática Polimórfica e Índice Compuesto para Consultas de Pasajeros
+// Versión Arquitectura: V3.3 - Soporte 'pago_viaje', categoriaComision, tipoServicio y alineación tipo/tipoOperacion
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\models\HistorialSaldo.js
  * Misión: Persistir cada movimiento financiero y auditoría contable ejecutada en el sistema,
  * extendiendo el soporte relacional a Conductores, Pasajeros y Usuarios generales.
- * Integridad: Fusión Atómica. Preserva todo el ecosistema previo (Hooks de guardas anti-NaN/undefined,
- * compatibilidad de campos heredados conductorId/entidadId, refPath dinámico y registro explícito de modelos).
- * Ajuste V3.2: Incorporación del campo 'pasajeroId', sincronización bidireccional en hook pre('save')
- * e índice compuesto { pasajeroId: 1, createdAt: -1 } para optimizar consultas de historial financiero de pasajeros.
+ * Ajuste V3.3: Se agrega 'pago_viaje' al enum de tipo, campos categoriaComision, tipoServicio y tipoOperacion,
+ * sincronización automática tipo <-> tipoOperacion en pre('save') e índice para consultas de comisiones.
  */
 
 import mongoose from 'mongoose';
@@ -46,8 +44,27 @@ const HistorialSaldoSchema = new mongoose.Schema({
     },
     tipo: {
         type: String,
-        enum: ['descuento_comision', 'recarga', 'recarga_manual', 'devolucion', 'transferencia'], // Soporte extendido transaccional
+        enum: ['descuento_comision', 'pago_viaje', 'recarga', 'recarga_manual', 'devolucion', 'transferencia'],
         required: true
+    },
+    // 🏷️ COMPATIBILIDAD CON DRIVER NATIVO (wallet.controller.js)
+    tipoOperacion: {
+        type: String,
+        enum: ['RECARGA', 'DEBITO', 'COMISION', 'PAGO_VIAJE', 'DEVOLUCION', 'TRANSFERENCIA', null],
+        default: null
+    },
+    // 💰 CLASIFICACIÓN EXACTA DE COMISIÓN (TAXIA CIMCO)
+    categoriaComision: {
+        type: String,
+        enum: ['PORCENTAJE_10', 'FIJO_500', null],
+        default: null
+    },
+    // 🛵 SUBROL / SERVICIO QUE GENERÓ EL MOVIMIENTO
+    tipoServicio: {
+        type: String,
+        lowercase: true,
+        trim: true,
+        default: null
     },
     monto: {
         type: Number,
@@ -73,10 +90,11 @@ const HistorialSaldoSchema = new mongoose.Schema({
     timestamps: true // Trazabilidad temporal automática (createdAt, updatedAt)
 });
 
-// 🚀 ÍNDICES COMPUESTOS: Optimización de consultas de auditoría, kardex y reportes cronológicos por entidad/conductor/pasajero
+// 🚀 ÍNDICES COMPUESTOS: Optimización de consultas de auditoría, kardex, comisiones y reportes cronológicos
 HistorialSaldoSchema.index({ entidadId: 1, createdAt: -1 });
 HistorialSaldoSchema.index({ conductorId: 1, createdAt: -1 });
 HistorialSaldoSchema.index({ pasajeroId: 1, createdAt: -1 });
+HistorialSaldoSchema.index({ tipo: 1, categoriaComision: 1, createdAt: -1 });
 
 // 🛡️ GUARDA DE SEGURIDAD Y SINCRONIZACIÓN POLIMÓRFICA (Anti-Undefined / Multi-Modelo)
 HistorialSaldoSchema.pre('save', function(next) {
@@ -93,6 +111,29 @@ HistorialSaldoSchema.pre('save', function(next) {
     } else if (this.pasajeroId && !this.entidadId) {
         this.entidadId = this.pasajeroId;
         this.tipoEntidad = 'Usuario';
+    }
+
+    // Sincronización bidireccional tipo <-> tipoOperacion
+    if (!this.tipoOperacion && this.tipo) {
+        const mapaOperacion = {
+            descuento_comision: 'COMISION',
+            pago_viaje: 'PAGO_VIAJE',
+            recarga: 'RECARGA',
+            recarga_manual: 'RECARGA',
+            devolucion: 'DEVOLUCION',
+            transferencia: 'TRANSFERENCIA'
+        };
+        this.tipoOperacion = mapaOperacion[this.tipo] || null;
+    } else if (!this.tipo && this.tipoOperacion) {
+        const mapaTipo = {
+            RECARGA: 'recarga_manual',
+            DEBITO: 'descuento_comision',
+            COMISION: 'descuento_comision',
+            PAGO_VIAJE: 'pago_viaje',
+            DEVOLUCION: 'devolucion',
+            TRANSFERENCIA: 'transferencia'
+        };
+        this.tipo = mapaTipo[this.tipoOperacion] || 'descuento_comision';
     }
 
     // Sanitización numérica estricta contra corruptores de datos o valores vacíos

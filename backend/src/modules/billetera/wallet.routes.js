@@ -1,4 +1,4 @@
-// Versión Arquitectura: V22.0 - Blindaje de Idempotencia Perimetral, Validación de Monto y Preservación de targetUserId
+// Versión Arquitectura: V22.1 - Registro de ruta POST /transferir y sanitización de destinatarioId
 /**
  * Ubicación: backend/src/modules/billetera/wallet.routes.js
  * Misión: Exponer las rutas de gestión de billetera bajo Clean Architecture con validación estricta
@@ -11,7 +11,8 @@ import {
     obtenerHistorialMovimientos,
     gestionarSaldoManual,
     recargarSaldo,
-    debitarSaldo
+    debitarSaldo,
+    transferirSaldo
 } from './wallet.controller.js';
 import * as walletController from './wallet.controller.js';
 import authMiddlewareModule from '../../middleware/auth.middleware.js';
@@ -54,7 +55,8 @@ const sanitizarIdentificadoresPayload = (req, res, next) => {
         if (!obj || typeof obj !== 'object') return;
         const camposTarget = [
             '_id', 'uid', 'id', 'usuarioId', 'targetId', 'targetUserId',
-            'conductorId', 'pasajeroId', 'despachadorId', 'transaccionId', 'billeteraId'
+            'destinatarioId', 'conductorId', 'pasajeroId', 'despachadorId',
+            'transaccionId', 'billeteraId'
         ];
 
         camposTarget.forEach((campo) => {
@@ -137,7 +139,7 @@ const resolverHandler = (handlerNombre, fallbackHandler = null) => (req, res, ne
 router.get('/saldo', requiereAutenticacion, obtenerSaldo);
 router.get('/historial', requiereAutenticacion, resolverHandler('obtenerHistorialMovimientos', obtenerHistorialMovimientos));
 
-// 🛡️ RUTAS PROTEGIDAS DE OPERACIONES EN BILLETERA (RECARGA Y DÉBITO)
+// 🛡️ RUTAS PROTEGIDAS DE OPERACIONES EN BILLETERA (RECARGA, DÉBITO Y TRANSFERENCIA)
 router.post(
     '/recargar',
     requiereAutenticacion,
@@ -150,6 +152,13 @@ router.post(
     requiereAutenticacion,
     validarOperacionFinanciera({ exigirIdempotencyKey: false }),
     resolverHandler('debitarSaldo', debitarSaldo)
+);
+
+router.post(
+    '/transferir',
+    requiereAutenticacion,
+    validarOperacionFinanciera({ exigirIdempotencyKey: false }),
+    resolverHandler('transferirSaldo', transferirSaldo)
 );
 
 // 🛡️ RUTAS PROTEGIDAS ADMIN/CEO: GESTIÓN DE SALDOS Y FONDOS GLOBALES
