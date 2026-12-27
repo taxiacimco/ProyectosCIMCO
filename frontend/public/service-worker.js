@@ -1,11 +1,11 @@
-// Versión Arquitectura: V10.0 - Service Worker PWA Dinámico con Estrategia Network-First y Bypass Perimetral
+// Versión Arquitectura: V10.1 - Bypass perimetral para onrender.com y rotación de caché a v5
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\public\service-worker.js
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\public\service-worker.js
  * Misión: Proveer almacenamiento en caché seguro con estrategia Network-First para assets estáticos, 
  *         soporte PWA offline, sincronización dinámica para tunnels y bypass estricto para APIs/Sockets/Firebase.
  */
 
-const CACHE_NAME = "taxia-cimco-static-v4";
+const CACHE_NAME = "taxia-cimco-static-v5";
 
 // Lista de recursos estáticos canónicos verificados en disco
 const ASSETS_CANONICOS = [
@@ -65,6 +65,7 @@ self.addEventListener("fetch", (event) => {
   // BYPASS TOTAL: No cachear llamadas al backend, sockets, pasarelas de pago, Firebase ni dominios dinámicos de desarrollo
   const esLlamadaApi = 
     url.pathname.startsWith("/api/") ||
+    url.hostname.includes("onrender.com") ||
     url.hostname.includes("railway.app") ||
     url.hostname.includes("firestore.googleapis.com") ||
     url.hostname.includes("identitytoolkit.googleapis.com") ||

@@ -1,1 +1,8 @@
-{"rewrites":[{"source":"/(.*)","destination":"/index.html"}]}
+{
+  "rewrites": [
+    {
+      "source": "/((?!manifest\\.json|service-worker\\.js|registerSW\\.js|assets/|.*\\..*).*)",
+      "destination": "/index.html"
+    }
+  ]
+}
