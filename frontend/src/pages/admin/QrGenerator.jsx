@@ -1,8 +1,8 @@
-// Versión Arquitectura: V24.2 - Exportación por Defecto Completa para Soporte de Carga Perezosa (React.lazy)
+// Versión Arquitectura: V24.3 - Alineación de Entornos QR (Producción main / Preview dev / Local)
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\admin\QrGenerator.jsx
- * Misión: Generación de códigos QR de alta legibilidad con conmutación entre Entornos Locales y Producción (Vercel).
- * Ajuste V24.2: Asegurar la firma de exportación por defecto (export default QrGenerator) para garantizar compatibilidad atómica al ser importado mediante React.lazy() en el enrutador principal.
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\pages\admin\QrGenerator.jsx
+ * Misión: Generación de códigos QR de alta legibilidad con conmutación entre Entornos Locales/DEV y Producción (Vercel).
+ * Ajuste V24.3: Alinear URL_PRODUCCION a https://frontend-taxia-cimco.vercel.app y getUrlLocal() a window.location.origin (DEV/Local).
  * Estilo: CIMCO-UI V9.3 Dark Mode Premium Glassmorphism.
  */
 
@@ -24,25 +24,21 @@ const QrGenerator = () => {
     const [loadingHistorial, setLoadingHistorial] = useState(true);
     const qrRef = useRef(null);
 
-    // 🌐 DEFINICIÓN DE ENTORNOS DEDICADOS
-    const URL_PRODUCCION = import.meta.env?.VITE_FRONTEND_URL_PROD || "https://frontend-opal-eight-58.vercel.app";
+    // 🌐 DEFINICIÓN DE ENTORNOS DEDICADOS (V24.3 - Alineado a Producción main y Preview dev)
+    const URL_PRODUCCION = "https://frontend-taxia-cimco.vercel.app";
     
     const getUrlLocal = () => {
         try {
-            if (import.meta.env?.VITE_FRONTEND_URL && !import.meta.env.VITE_FRONTEND_URL.includes('vercel.app')) {
+            if (typeof window !== 'undefined' && window.location?.origin) {
+                return window.location.origin.replace(/\/$/, '');
+            }
+            if (import.meta.env?.VITE_FRONTEND_URL && !import.meta.env.VITE_FRONTEND_URL.includes('opal-eight-58')) {
                 return import.meta.env.VITE_FRONTEND_URL.replace(/\/$/, '');
             }
-            if (import.meta.env?.VITE_APP_BASE_URL) {
-                return import.meta.env.VITE_APP_BASE_URL.replace(/\/$/, '');
-            }
-            if (typeof window !== 'undefined' && window.location?.origin) {
-                return window.location.origin;
-            }
         } catch (err) {
-            console.warn("⚠️ Error obteniendo origen dinámico local:", err);
+            console.warn("⚠️ Error obteniendo origen dinámico local/dev:", err);
         }
-        // Fallback robusto basado estrictamente en window.location.origin o dinámico sin IP estática hardcodeada
-        return (typeof window !== 'undefined' && window.location?.origin) ? window.location.origin : "http://localhost:5173";
+        return "https://frontend-git-dev-taxia-cimco.vercel.app";
     };
 
     const baseUrlActiva = entorno === 'produccion' ? URL_PRODUCCION : getUrlLocal();
@@ -271,7 +267,7 @@ const QrGenerator = () => {
                                                 : 'bg-zinc-950/60 border-white/5 text-zinc-500 hover:text-zinc-300'
                                         }`}
                                     >
-                                        <Laptop size={12} /> Pruebas Locales (LAN)
+                                        <Laptop size={12} /> Pruebas (DEV / Local)
                                     </button>
                                 </div>
                             </div>
@@ -298,7 +294,7 @@ const QrGenerator = () => {
                                 </p>
                                 {entorno === 'local' && (
                                     <p className="text-[9px] text-blue-400/80 font-mono">
-                                        ⚠️ Nota: Los QR Locales requieren que el dispositivo esté en la misma red o usar la IP local dinámica detectada. Para calcomanías impresas utiliza Producción.
+                                        ⚠️ Nota: Los QR Locales/DEV usan el origen activo desde donde generas el código. Para calcomanías impresas utiliza Producción.
                                     </p>
                                 )}
                             </div>
