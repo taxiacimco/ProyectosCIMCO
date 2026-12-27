@@ -1,11 +1,11 @@
-// Versión Arquitectura: V15.3 - Mapeo Defensivo de Límites de Flota y Control de Retorno SPA
+// Versión Arquitectura: V15.4 - Estandarización de getApiBaseUrl() para Producción (Render) y Local
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\admin\Cooperativas.jsx
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\pages\admin\Cooperativas.jsx
  * Misión: Control de Cooperativas y Flotas
- * Ajuste V15.3:
- *  1. Mapeo defensivo estricto para límite de vehículos / flota (limiteFlota, limiteVehiculos) contra undefined/null.
- *  2. Preservación del estado de navegación mediante React Router navigate('/admin/dashboard').
- *  3. Integración limpia con alias @ y guardas de seguridad en desestructuración/parseo de respuestas MongoDB.
+ * Ajuste V15.4:
+ *  1. Helper unificado getApiBaseUrl() con prioridad VITE_API_BASE_URL || VITE_API_URL y fallback a Render.
+ *  2. Mapeo defensivo estricto para límite de vehículos / flota (limiteFlota, limiteVehiculos) contra undefined/null.
+ *  3. Preservación del estado de navegación mediante React Router navigate('/admin/dashboard').
  */
 
 import React, { useState, useEffect } from 'react';
@@ -23,6 +23,18 @@ import {
   X,
   Loader2
 } from 'lucide-react';
+
+// 🌐 RESOLUCIÓN UNIFICADA DE URL BASE DEL BACKEND (Igual que AdminDashboard.jsx)
+const getApiBaseUrl = () => {
+  const envUrl = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL;
+  if (envUrl && typeof envUrl === 'string' && envUrl.trim().length > 0) {
+    return envUrl.trim().replace(/\/api\/?$/, '').replace(/\/$/, '');
+  }
+  if (typeof window !== 'undefined' && window.location.hostname === 'localhost') {
+    return 'http://localhost:8080';
+  }
+  return 'https://proyectoscimco-gap5.onrender.com';
+};
 
 const Cooperativas = () => {
   const navigate = useNavigate();
@@ -58,8 +70,7 @@ const Cooperativas = () => {
   const cargarCooperativas = async () => {
     try {
       setLoading(true);
-      const rawBaseUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
-      const cleanBaseUrl = rawBaseUrl.replace(/\/api\/?$/, '').replace(/\/$/, '');
+      const cleanBaseUrl = getApiBaseUrl();
       const token = await getAuthToken();
 
       const response = await fetch(`${cleanBaseUrl}/api/cooperativas`, {
@@ -103,8 +114,7 @@ const Cooperativas = () => {
 
     try {
       setGuardando(true);
-      const rawBaseUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
-      const cleanBaseUrl = rawBaseUrl.replace(/\/api\/?$/, '').replace(/\/$/, '');
+      const cleanBaseUrl = getApiBaseUrl();
       const token = await getAuthToken();
 
       const response = await fetch(`${cleanBaseUrl}/api/cooperativas`, {

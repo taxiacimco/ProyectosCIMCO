@@ -1,9 +1,9 @@
-// Versión Arquitectura: V15.3 - Integración de CajaTaxia (/api/caja/resumen), Separación de Capitales y Comisiones (10% + $500)
+// Versión Arquitectura: V15.4 - Integración de Pestaña Control de Cooperativas (lazy loading + TABS_CONFIG)
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\admin\AdminDashboard.jsx
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\pages\admin\AdminDashboard.jsx
  * Misión: Consola gerencial principal con separación contable (Pasajeros/Oficina vs Flota Conductores),
- *         comisiones consolidadas (10% + $500), Balance Neto de Caja TAXIA, sincronización instantánea
- *         vía Socket.io y cancelación segura de peticiones con AbortController.
+ *         comisiones consolidadas (10% + $500), Balance Neto de Caja TAXIA, Control de Cooperativas,
+ *         sincronización instantánea vía Socket.io y cancelación segura de peticiones con AbortController.
  * UI Standard: CIMCO-UI V9.3 Pure Glassmorphism.
  */
 
@@ -27,6 +27,7 @@ const GestionBilleteras = lazy(() => import('@/components/admin/GestionBilletera
 const DirectorioGlobal = lazy(() => import('@/components/admin/DirectorioGlobal'));
 const GestionAdmins = lazy(() => import('@/components/admin/GestionAdmins'));
 const CajaTaxia = lazy(() => import('@/components/admin/CajaTaxia'));
+const Cooperativas = lazy(() => import('@/pages/admin/Cooperativas'));
 
 // 🛡️ MATRIZ DE NAVEGACIÓN CORPORATIVA (Módulos Tácticos y Alias Polimórficos)
 const TABS_CONFIG = [
@@ -34,6 +35,7 @@ const TABS_CONFIG = [
     { id: 'radar', label: 'Mapa Radar', icon: Map, restricted: false },
     { id: 'directorio', label: 'Directorio', icon: Users, restricted: false },
     { id: 'operadores', label: 'Operadores', icon: UserCheck, restricted: false },
+    { id: 'cooperativas', label: 'Cooperativas', icon: Building2, restricted: true, aliases: ['flotas'] },
     { id: 'admins', label: 'Credenciales Oficina', icon: KeyRound, restricted: true, aliases: ['credenciales'] },
     { id: 'qr', label: 'Matriz QR', icon: QrCode, restricted: true, aliases: ['matriz-qr'] },
     { id: 'billeteras', label: 'Billeteras', icon: Wallet, restricted: true },
@@ -533,7 +535,7 @@ const AdminDashboard = () => {
 
                                     {/* TARJETA 2: CONTROL DE COOPERATIVAS */}
                                     <div 
-                                        onClick={() => cambiarPestana('operadores')}
+                                        onClick={() => cambiarPestana('cooperativas')}
                                         className="backdrop-blur-md bg-[#121214]/80 hover:bg-zinc-900/90 border border-white/5 hover:border-cyan-500/40 rounded-2xl p-5 shadow-2xl transition-all cursor-pointer group"
                                     >
                                         <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 mb-3 group-hover:scale-110 transition-transform">
@@ -595,6 +597,16 @@ const AdminDashboard = () => {
                         <div className="animate-in fade-in duration-300">
                             <ListaOperadores />
                         </div>
+                    )}
+
+                    {pestanaActiva === 'cooperativas' && (
+                        tieneAccesoFinanciero ? (
+                            <div className="animate-in fade-in duration-300">
+                                <Cooperativas />
+                            </div>
+                        ) : (
+                            <BloqueoSeguridad modulo="Control de Cooperativas y Flotas" />
+                        )
                     )}
 
                     {pestanaActiva === 'admins' && (
