@@ -1,10 +1,10 @@
-// Versión Arquitectura: V4.2 - Incorporación de transferirSaldo con aislamiento ACID, idempotencia y Socket.io en tiempo real
+// Versión Arquitectura: V4.3 - Unificación Canónica de Saldos (resolverSaldoUnificado) y Propagación Atómica ACID
 /**
  * Ubicación: backend/src/modules/billetera/wallet.controller.js
  * Misión: Controlador integral de billetera bajo sintaxis ES Modules nativa con transacciones atómicas ACID
- *         (session.withTransaction), deduplicación estricta por X-Idempotency-Key en MongoDB,
- *         actualización en cascada entre colecciones, revaluación automática de estado operativo (umbral $2.000 COP),
- *         auditoría doble (MongoDB + Firestore) y emisión Socket.io en tiempo real.
+ *         (session.withTransaction), resolución unificada de saldos multirrol, deduplicación estricta por
+ *         X-Idempotency-Key en MongoDB, actualización en cascada entre colecciones, revaluación automática de
+ *         estado operativo (umbral $2.000 COP), auditoría doble (MongoDB + Firestore) y emisión Socket.io en tiempo real.
  */
 
 import mongoose from 'mongoose';
@@ -40,6 +40,26 @@ const calcularEstadoOperativo = (coleccionOrigen, rolUsuario, saldoNuevo, estado
         return saldoNuevo >= 2000 ? 'DISPONIBLE' : 'BLOQUEADO_SALDO';
     }
     return estadoActual || null;
+};
+
+/**
+ * Helper canónico para resolver saldo real multirrol evitando falsos $0 por campos legacy desincronizados.
+ */
+const resolverSaldoUnificado = (doc) => {
+    if (!doc || typeof doc !== 'object') return 0;
+    const candidatos = [
+        doc?.billetera?.saldo,
+        doc?.saldoWallet,
+        doc?.saldo,
+        doc?.balance,
+        typeof doc?.billetera === 'number' ? doc.billetera : undefined
+    ]
+        .filter((v) => v !== undefined && v !== null && !Number.isNaN(Number(v)))
+        .map((v) => Math.round(Number(v)));
+
+    if (candidatos.length === 0) return 0;
+    const saldoPositivo = candidatos.find((v) => v > 0);
+    return saldoPositivo !== undefined ? saldoPositivo : candidatos[0];
 };
 
 /**
@@ -87,6 +107,32 @@ const construirFiltroCascadaUsuarios = (doc) => {
 };
 
 /**
+ * Localiza todos los documentos coincidentes en las colecciones del ecosistema y consolida una única fuente de verdad de saldo.
+ */
+const localizarDocumentosUsuario = async (db, queryFilter, session) => {
+    const colecciones = ['conductores', 'despachadores', 'pasajeros', 'usuarios'];
+    const encontrados = [];
+
+    for (const colName of colecciones) {
+        const doc = await db.collection(colName).findOne(queryFilter, { session });
+        if (doc) {
+            encontrados.push({ colName, doc });
+        }
+    }
+
+    if (encontrados.length === 0) {
+        return { encontrados: [], primario: null, saldoAnterior: 0 };
+    }
+
+    // Prioriza el primer documento que tenga saldo positivo; si todos son 0, usa el primero por orden de colección.
+    const conSaldoPositivo = encontrados.find((item) => resolverSaldoUnificado(item.doc) > 0);
+    const primario = conSaldoPositivo || encontrados[0];
+    const saldoAnterior = resolverSaldoUnificado(primario.doc);
+
+    return { encontrados, primario, saldoAnterior };
+};
+
+/**
  * Obtiene el saldo actual del usuario autenticado o especificado mediante Promise.all y proyección reducida.
  */
 export const obtenerSaldo = async (req, res) => {
@@ -102,7 +148,16 @@ export const obtenerSaldo = async (req, res) => {
             return res.status(503).json({ success: false, message: 'Base de datos no inicializada' });
         }
 
-        const projection = { projection: { saldo: 1, 'billetera.saldo': 1, uid: 1 } };
+        const projection = {
+            projection: {
+                saldo: 1,
+                saldoWallet: 1,
+                balance: 1,
+                billetera: 1,
+                'billetera.saldo': 1,
+                uid: 1
+            }
+        };
 
         const [usuarioUid, pasajeroUid, conductorUid] = await Promise.all([
             db.collection('usuarios').findOne({ uid: targetUserId }, projection),
@@ -110,23 +165,24 @@ export const obtenerSaldo = async (req, res) => {
             db.collection('conductores').findOne({ uid: targetUserId }, projection)
         ]);
 
-        let usuario = usuarioUid || pasajeroUid || conductorUid;
+        let candidatosDoc = [usuarioUid, pasajeroUid, conductorUid].filter(Boolean);
 
-        if (!usuario && mongoose.Types.ObjectId.isValid(targetUserId)) {
+        if (candidatosDoc.length === 0 && mongoose.Types.ObjectId.isValid(targetUserId)) {
             const objectId = new mongoose.Types.ObjectId(targetUserId);
             const [usuarioId, pasajeroId, conductorId] = await Promise.all([
                 db.collection('usuarios').findOne({ _id: objectId }, projection),
                 db.collection('pasajeros').findOne({ _id: objectId }, projection),
                 db.collection('conductores').findOne({ _id: objectId }, projection)
             ]);
-            usuario = usuarioId || pasajeroId || conductorId;
+            candidatosDoc = [usuarioId, pasajeroId, conductorId].filter(Boolean);
         }
 
-        if (!usuario) {
+        if (candidatosDoc.length === 0) {
             return res.status(404).json({ success: false, message: 'Usuario no encontrado en los registros del sistema.' });
         }
 
-        const saldoActual = Math.round(Number(usuario.saldo ?? usuario.billetera?.saldo ?? 0));
+        const docConSaldo = candidatosDoc.find((d) => resolverSaldoUnificado(d) > 0) || candidatosDoc[0];
+        const saldoActual = resolverSaldoUnificado(docConSaldo);
 
         return res.status(200).json({
             success: true,
@@ -201,52 +257,50 @@ export const actualizarSaldo = async (req, res) => {
                 ? { $or: [{ uid: usuarioId }, { _id: new mongoose.Types.ObjectId(usuarioId) }] }
                 : { uid: usuarioId };
 
-            const colecciones = ['conductores', 'despachadores', 'pasajeros', 'usuarios'];
-            let encontrado = false;
+            const { encontrados, primario } = await localizarDocumentosUsuario(db, queryFilter, session);
 
-            for (const colName of colecciones) {
-                const targetDoc = await db.collection(colName).findOne(queryFilter, { session });
-                if (targetDoc) {
-                    encontrado = true;
-                    const nuevoEstado = calcularEstadoOperativo(colName, targetDoc.rol, nuevoSaldo, targetDoc.estadoOperativo);
-                    const updateFields = {
-                        saldo: nuevoSaldo,
-                        'billetera.saldo': nuevoSaldo,
-                        updatedAt: new Date()
-                    };
-                    if (nuevoEstado) {
-                        updateFields.estadoOperativo = nuevoEstado;
-                    }
-
-                    await db.collection(colName).updateOne(
-                        { _id: targetDoc._id },
-                        { $set: updateFields },
-                        { session }
-                    );
-
-                    const targetUid = targetDoc.uid || targetDoc._id.toString();
-
-                    if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
-                        await db.collection('usuarios').updateMany(
-                            construirFiltroCascadaUsuarios(targetDoc),
-                            { $set: updateFields },
-                            { session }
-                        );
-                    }
-
-                    usuarioActualizado = {
-                        uid: targetUid,
-                        coleccion: colName,
-                        nuevoEstado
-                    };
-                }
-            }
-
-            if (!encontrado) {
+            if (encontrados.length === 0 || !primario) {
                 const err = new Error('Usuario no encontrado para actualizar saldo.');
                 err.statusCode = 404;
                 throw err;
             }
+
+            for (const { colName, doc: targetDoc } of encontrados) {
+                const nuevoEstado = calcularEstadoOperativo(colName, targetDoc.rol, nuevoSaldo, targetDoc.estadoOperativo);
+                const updateFields = {
+                    saldo: nuevoSaldo,
+                    saldoWallet: nuevoSaldo,
+                    'billetera.saldo': nuevoSaldo,
+                    updatedAt: new Date()
+                };
+                if (nuevoEstado) {
+                    updateFields.estadoOperativo = nuevoEstado;
+                }
+
+                await db.collection(colName).updateOne(
+                    { _id: targetDoc._id },
+                    { $set: updateFields },
+                    { session }
+                );
+
+                if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
+                    await db.collection('usuarios').updateMany(
+                        construirFiltroCascadaUsuarios(targetDoc),
+                        { $set: updateFields },
+                        { session }
+                    );
+                }
+            }
+
+            const targetDoc = primario.doc;
+            const targetUid = targetDoc.uid || targetDoc._id.toString();
+            const nuevoEstadoPrimario = calcularEstadoOperativo(primario.colName, targetDoc.rol, nuevoSaldo, targetDoc.estadoOperativo);
+
+            usuarioActualizado = {
+                uid: targetUid,
+                coleccion: primario.colName,
+                nuevoEstado: nuevoEstadoPrimario
+            };
         });
 
         try {
@@ -333,59 +387,49 @@ export const recargarSaldo = async (req, res) => {
                 ? { $or: [{ uid: targetUserId }, { _id: new mongoose.Types.ObjectId(targetUserId) }] }
                 : { uid: targetUserId };
 
-            const colecciones = ['conductores', 'despachadores', 'pasajeros', 'usuarios'];
-            let targetDocFound = null;
-            let coleccionOrigenFound = '';
+            const { encontrados, primario, saldoAnterior } = await localizarDocumentosUsuario(db, queryFilter, session);
 
-            for (const colName of colecciones) {
-                const doc = await db.collection(colName).findOne(queryFilter, { session });
-                if (doc) {
-                    if (!targetDocFound) {
-                        targetDocFound = doc;
-                        coleccionOrigenFound = colName;
-                    }
-
-                    const saldoAnterior = Math.round(Number(doc.saldo ?? doc.billetera?.saldo ?? 0));
-                    const saldoNuevo = saldoAnterior + montoNumerico;
-                    const rolUsuario = doc.rol || doc.tipoUsuario || colName;
-                    const nuevoEstadoOperativo = calcularEstadoOperativo(colName, rolUsuario, saldoNuevo, doc.estadoOperativo);
-
-                    const updateFields = {
-                        saldo: saldoNuevo,
-                        'billetera.saldo': saldoNuevo,
-                        updatedAt: new Date()
-                    };
-
-                    if (nuevoEstadoOperativo) {
-                        updateFields.estadoOperativo = nuevoEstadoOperativo;
-                    }
-
-                    await db.collection(colName).updateOne(
-                        { _id: doc._id },
-                        { $set: updateFields },
-                        { session }
-                    );
-
-                    if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
-                        await db.collection('usuarios').updateMany(
-                            construirFiltroCascadaUsuarios(doc),
-                            { $set: updateFields },
-                            { session }
-                        );
-                    }
-                }
-            }
-
-            if (!targetDocFound) {
+            if (encontrados.length === 0 || !primario) {
                 const err = new Error('Usuario objetivo no encontrado en ninguna colección del sistema.');
                 err.statusCode = 404;
                 throw err;
             }
 
-            const targetDoc = targetDocFound;
-            const coleccionOrigen = coleccionOrigenFound;
-            const saldoAnterior = Math.round(Number(targetDoc.saldo ?? targetDoc.billetera?.saldo ?? 0));
             const saldoNuevo = saldoAnterior + montoNumerico;
+
+            // Propagar el saldoNuevo unificado a todas las colecciones donde exista el usuario
+            for (const { colName, doc } of encontrados) {
+                const rolUsuario = doc.rol || doc.tipoUsuario || colName;
+                const nuevoEstadoOperativo = calcularEstadoOperativo(colName, rolUsuario, saldoNuevo, doc.estadoOperativo);
+
+                const updateFields = {
+                    saldo: saldoNuevo,
+                    saldoWallet: saldoNuevo,
+                    'billetera.saldo': saldoNuevo,
+                    updatedAt: new Date()
+                };
+
+                if (nuevoEstadoOperativo) {
+                    updateFields.estadoOperativo = nuevoEstadoOperativo;
+                }
+
+                await db.collection(colName).updateOne(
+                    { _id: doc._id },
+                    { $set: updateFields },
+                    { session }
+                );
+
+                if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
+                    await db.collection('usuarios').updateMany(
+                        construirFiltroCascadaUsuarios(doc),
+                        { $set: updateFields },
+                        { session }
+                    );
+                }
+            }
+
+            const targetDoc = primario.doc;
+            const coleccionOrigen = primario.colName;
             const rolUsuario = targetDoc.rol || targetDoc.tipoUsuario || coleccionOrigen;
             const nuevoEstadoOperativo = calcularEstadoOperativo(coleccionOrigen, rolUsuario, saldoNuevo, targetDoc.estadoOperativo);
 
@@ -564,66 +608,55 @@ export const debitarSaldo = async (req, res) => {
                 ? { $or: [{ uid: targetUserId }, { _id: new mongoose.Types.ObjectId(targetUserId) }] }
                 : { uid: targetUserId };
 
-            const colecciones = ['conductores', 'despachadores', 'pasajeros', 'usuarios'];
-            let targetDocFound = null;
-            let coleccionOrigenFound = '';
+            const { encontrados, primario, saldoAnterior } = await localizarDocumentosUsuario(db, queryFilter, session);
 
-            for (const colName of colecciones) {
-                const doc = await db.collection(colName).findOne(queryFilter, { session });
-                if (doc) {
-                    if (!targetDocFound) {
-                        targetDocFound = doc;
-                        coleccionOrigenFound = colName;
-                    }
-
-                    const saldoAnterior = Math.round(Number(doc.saldo ?? doc.billetera?.saldo ?? 0));
-                    const saldoNuevo = saldoAnterior - montoNumerico;
-
-                    if (saldoNuevo < 0) {
-                        const err = new Error(`Fondos insuficientes para realizar el débito. Saldo disponible: $${saldoAnterior} COP. Intenta debitar: $${montoNumerico} COP.`);
-                        err.statusCode = 400;
-                        throw err;
-                    }
-
-                    const rolUsuario = doc.rol || doc.tipoUsuario || colName;
-                    const nuevoEstadoOperativo = calcularEstadoOperativo(colName, rolUsuario, saldoNuevo, doc.estadoOperativo);
-
-                    const updateFields = {
-                        saldo: saldoNuevo,
-                        'billetera.saldo': saldoNuevo,
-                        updatedAt: new Date()
-                    };
-
-                    if (nuevoEstadoOperativo) {
-                        updateFields.estadoOperativo = nuevoEstadoOperativo;
-                    }
-
-                    await db.collection(colName).updateOne(
-                        { _id: doc._id },
-                        { $set: updateFields },
-                        { session }
-                    );
-
-                    if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
-                        await db.collection('usuarios').updateMany(
-                            construirFiltroCascadaUsuarios(doc),
-                            { $set: updateFields },
-                            { session }
-                        );
-                    }
-                }
-            }
-
-            if (!targetDocFound) {
+            if (encontrados.length === 0 || !primario) {
                 const err = new Error('Usuario objetivo no encontrado en ninguna colección del sistema.');
                 err.statusCode = 404;
                 throw err;
             }
 
-            const targetDoc = targetDocFound;
-            const coleccionOrigen = coleccionOrigenFound;
-            const saldoAnterior = Math.round(Number(targetDoc.saldo ?? targetDoc.billetera?.saldo ?? 0));
             const saldoNuevo = saldoAnterior - montoNumerico;
+
+            if (saldoNuevo < 0) {
+                const err = new Error(`Fondos insuficientes para realizar el débito. Saldo disponible: $${saldoAnterior} COP. Intenta debitar: $${montoNumerico} COP.`);
+                err.statusCode = 400;
+                throw err;
+            }
+
+            // Propagar el saldoNuevo resultante a todas las colecciones donde exista el usuario
+            for (const { colName, doc } of encontrados) {
+                const rolUsuario = doc.rol || doc.tipoUsuario || colName;
+                const nuevoEstadoOperativo = calcularEstadoOperativo(colName, rolUsuario, saldoNuevo, doc.estadoOperativo);
+
+                const updateFields = {
+                    saldo: saldoNuevo,
+                    saldoWallet: saldoNuevo,
+                    'billetera.saldo': saldoNuevo,
+                    updatedAt: new Date()
+                };
+
+                if (nuevoEstadoOperativo) {
+                    updateFields.estadoOperativo = nuevoEstadoOperativo;
+                }
+
+                await db.collection(colName).updateOne(
+                    { _id: doc._id },
+                    { $set: updateFields },
+                    { session }
+                );
+
+                if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
+                    await db.collection('usuarios').updateMany(
+                        construirFiltroCascadaUsuarios(doc),
+                        { $set: updateFields },
+                        { session }
+                    );
+                }
+            }
+
+            const targetDoc = primario.doc;
+            const coleccionOrigen = primario.colName;
             const rolUsuario = targetDoc.rol || targetDoc.tipoUsuario || coleccionOrigen;
             const nuevoEstadoOperativo = calcularEstadoOperativo(coleccionOrigen, rolUsuario, saldoNuevo, targetDoc.estadoOperativo);
 
@@ -817,70 +850,57 @@ export const gestionarSaldoManual = async (req, res) => {
                 ? { $or: [{ uid: targetUserId }, { _id: new mongoose.Types.ObjectId(targetUserId) }] }
                 : { uid: targetUserId };
 
-            const colecciones = ['conductores', 'despachadores', 'pasajeros', 'usuarios'];
-            let targetDocFound = null;
-            let coleccionOrigenFound = '';
+            const { encontrados, primario, saldoAnterior } = await localizarDocumentosUsuario(db, queryFilter, session);
 
-            for (const colName of colecciones) {
-                const doc = await db.collection(colName).findOne(queryFilter, { session });
-                if (doc) {
-                    if (!targetDocFound) {
-                        targetDocFound = doc;
-                        coleccionOrigenFound = colName;
-                    }
-
-                    const saldoAnterior = Math.round(Number(doc.saldo ?? doc.billetera?.saldo ?? 0));
-                    const esRecarga = tipoOperacion.toUpperCase() === 'RECARGA';
-                    const ajusteMonto = esRecarga ? montoNumerico : -montoNumerico;
-                    const saldoNuevo = saldoAnterior + ajusteMonto;
-
-                    if (saldoNuevo < 0) {
-                        const err = new Error(`Fondos insuficientes para débito. Saldo actual: $${saldoAnterior} COP. Intenta debitar: $${montoNumerico} COP.`);
-                        err.statusCode = 400;
-                        throw err;
-                    }
-
-                    const rolUsuario = doc.rol || doc.tipoUsuario || colName;
-                    const nuevoEstadoOperativo = calcularEstadoOperativo(colName, rolUsuario, saldoNuevo, doc.estadoOperativo);
-
-                    const updateFields = {
-                        saldo: saldoNuevo,
-                        'billetera.saldo': saldoNuevo,
-                        updatedAt: new Date()
-                    };
-
-                    if (nuevoEstadoOperativo) {
-                        updateFields.estadoOperativo = nuevoEstadoOperativo;
-                    }
-
-                    await db.collection(colName).updateOne(
-                        { _id: doc._id },
-                        { $set: updateFields },
-                        { session }
-                    );
-
-                    if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
-                        await db.collection('usuarios').updateMany(
-                            construirFiltroCascadaUsuarios(doc),
-                            { $set: updateFields },
-                            { session }
-                        );
-                    }
-                }
-            }
-
-            if (!targetDocFound) {
+            if (encontrados.length === 0 || !primario) {
                 const err = new Error('Usuario objetivo no encontrado en ninguna colección del sistema.');
                 err.statusCode = 404;
                 throw err;
             }
 
-            const targetDoc = targetDocFound;
-            const coleccionOrigen = coleccionOrigenFound;
-            const saldoAnterior = Math.round(Number(targetDoc.saldo ?? targetDoc.billetera?.saldo ?? 0));
             const esRecarga = tipoOperacion.toUpperCase() === 'RECARGA';
             const ajusteMonto = esRecarga ? montoNumerico : -montoNumerico;
             const saldoNuevo = saldoAnterior + ajusteMonto;
+
+            if (saldoNuevo < 0) {
+                const err = new Error(`Fondos insuficientes para débito. Saldo actual: $${saldoAnterior} COP. Intenta debitar: $${montoNumerico} COP.`);
+                err.statusCode = 400;
+                throw err;
+            }
+
+            // Propagar el saldoNuevo unificado a todas las colecciones donde exista el usuario
+            for (const { colName, doc } of encontrados) {
+                const rolUsuario = doc.rol || doc.tipoUsuario || colName;
+                const nuevoEstadoOperativo = calcularEstadoOperativo(colName, rolUsuario, saldoNuevo, doc.estadoOperativo);
+
+                const updateFields = {
+                    saldo: saldoNuevo,
+                    saldoWallet: saldoNuevo,
+                    'billetera.saldo': saldoNuevo,
+                    updatedAt: new Date()
+                };
+
+                if (nuevoEstadoOperativo) {
+                    updateFields.estadoOperativo = nuevoEstadoOperativo;
+                }
+
+                await db.collection(colName).updateOne(
+                    { _id: doc._id },
+                    { $set: updateFields },
+                    { session }
+                );
+
+                if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
+                    await db.collection('usuarios').updateMany(
+                        construirFiltroCascadaUsuarios(doc),
+                        { $set: updateFields },
+                        { session }
+                    );
+                }
+            }
+
+            const targetDoc = primario.doc;
+            const coleccionOrigen = primario.colName;
             const rolUsuario = targetDoc.rol || targetDoc.tipoUsuario || coleccionOrigen;
             const nuevoEstadoOperativo = calcularEstadoOperativo(coleccionOrigen, rolUsuario, saldoNuevo, targetDoc.estadoOperativo);
 
@@ -1088,32 +1108,21 @@ export const transferirSaldo = async (req, res) => {
                 ? { $or: [{ uid: id }, { _id: new mongoose.Types.ObjectId(id) }] }
                 : { uid: id };
 
-            const colecciones = ['conductores', 'despachadores', 'pasajeros', 'usuarios'];
-
-            const localizarDoc = async (id) => {
-                const filtro = buildFilter(id);
-                for (const colName of colecciones) {
-                    const doc = await db.collection(colName).findOne(filtro, { session });
-                    if (doc) return { doc, colName };
-                }
-                return null;
-            };
-
-            const origen = await localizarDoc(origenUserId);
-            if (!origen) {
+            const origenInfo = await localizarDocumentosUsuario(db, buildFilter(origenUserId), session);
+            if (origenInfo.encontrados.length === 0 || !origenInfo.primario) {
                 const err = new Error('Cuenta de origen no encontrada.');
                 err.statusCode = 404;
                 throw err;
             }
 
-            const destino = await localizarDoc(destinatarioId);
-            if (!destino) {
+            const destinoInfo = await localizarDocumentosUsuario(db, buildFilter(destinatarioId), session);
+            if (destinoInfo.encontrados.length === 0 || !destinoInfo.primario) {
                 const err = new Error('Cuenta de destino no encontrada.');
                 err.statusCode = 404;
                 throw err;
             }
 
-            const saldoOrigenAnt = Math.round(Number(origen.doc.saldo ?? origen.doc.billetera?.saldo ?? 0));
+            const saldoOrigenAnt = origenInfo.saldoAnterior;
             const saldoOrigenNuevo = saldoOrigenAnt - montoNumerico;
             if (saldoOrigenNuevo < 0) {
                 const err = new Error(`Fondos insuficientes. Saldo disponible: $${saldoOrigenAnt} COP.`);
@@ -1121,30 +1130,37 @@ export const transferirSaldo = async (req, res) => {
                 throw err;
             }
 
-            const saldoDestinoAnt = Math.round(Number(destino.doc.saldo ?? destino.doc.billetera?.saldo ?? 0));
+            const saldoDestinoAnt = destinoInfo.saldoAnterior;
             const saldoDestinoNuevo = saldoDestinoAnt + montoNumerico;
 
-            const actualizarEntidad = async ({ doc, colName }, saldoNuevo) => {
-                const nuevoEstado = calcularEstadoOperativo(colName, doc.rol || colName, saldoNuevo, doc.estadoOperativo);
-                const updateFields = { saldo: saldoNuevo, 'billetera.saldo': saldoNuevo, updatedAt: new Date() };
-                if (nuevoEstado) updateFields.estadoOperativo = nuevoEstado;
+            const actualizarEntidad = async ({ encontrados, primario }, saldoNuevo) => {
+                for (const { doc, colName } of encontrados) {
+                    const nuevoEstado = calcularEstadoOperativo(colName, doc.rol || colName, saldoNuevo, doc.estadoOperativo);
+                    const updateFields = {
+                        saldo: saldoNuevo,
+                        saldoWallet: saldoNuevo,
+                        'billetera.saldo': saldoNuevo,
+                        updatedAt: new Date()
+                    };
+                    if (nuevoEstado) updateFields.estadoOperativo = nuevoEstado;
 
-                await db.collection(colName).updateOne({ _id: doc._id }, { $set: updateFields }, { session });
-                if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
-                    await db.collection('usuarios').updateMany(
-                        construirFiltroCascadaUsuarios(doc),
-                        { $set: updateFields },
-                        { session }
-                    );
+                    await db.collection(colName).updateOne({ _id: doc._id }, { $set: updateFields }, { session });
+                    if (['pasajeros', 'conductores', 'despachadores'].includes(colName)) {
+                        await db.collection('usuarios').updateMany(
+                            construirFiltroCascadaUsuarios(doc),
+                            { $set: updateFields },
+                            { session }
+                        );
+                    }
                 }
-                return nuevoEstado;
+                return calcularEstadoOperativo(primario.colName, primario.doc.rol || primario.colName, saldoNuevo, primario.doc.estadoOperativo);
             };
 
-            const estadoOrigenNuevo = await actualizarEntidad(origen, saldoOrigenNuevo);
-            const estadoDestinoNuevo = await actualizarEntidad(destino, saldoDestinoNuevo);
+            const estadoOrigenNuevo = await actualizarEntidad(origenInfo, saldoOrigenNuevo);
+            const estadoDestinoNuevo = await actualizarEntidad(destinoInfo, saldoDestinoNuevo);
 
-            const origenUid = origen.doc.uid || origen.doc._id.toString();
-            const destinoUid = destino.doc.uid || destino.doc._id.toString();
+            const origenUid = origenInfo.primario.doc.uid || origenInfo.primario.doc._id.toString();
+            const destinoUid = destinoInfo.primario.doc.uid || destinoInfo.primario.doc._id.toString();
             const txSalidaId = new mongoose.Types.ObjectId();
             const txEntradaId = new mongoose.Types.ObjectId();
             const ahora = new Date();
@@ -1156,9 +1172,9 @@ export const transferirSaldo = async (req, res) => {
                     usuarioId: origenUid,
                     pasajeroId: origenUid,
                     entidadId: origenUid,
-                    conductorId: origen.colName === 'conductores' ? origenUid : null,
-                    tipoEntidad: origen.colName === 'conductores' ? 'Conductor' : 'Usuario',
-                    coleccionOrigen: origen.colName,
+                    conductorId: origenInfo.primario.colName === 'conductores' ? origenUid : null,
+                    tipoEntidad: origenInfo.primario.colName === 'conductores' ? 'Conductor' : 'Usuario',
+                    coleccionOrigen: origenInfo.primario.colName,
                     tipo: 'transferencia',
                     tipoOperacion: 'TRANSFERENCIA',
                     monto: montoNumerico,
@@ -1178,9 +1194,9 @@ export const transferirSaldo = async (req, res) => {
                     usuarioId: destinoUid,
                     pasajeroId: destinoUid,
                     entidadId: destinoUid,
-                    conductorId: destino.colName === 'conductores' ? destinoUid : null,
-                    tipoEntidad: destino.colName === 'conductores' ? 'Conductor' : 'Usuario',
-                    coleccionOrigen: destino.colName,
+                    conductorId: destinoInfo.primario.colName === 'conductores' ? destinoUid : null,
+                    tipoEntidad: destinoInfo.primario.colName === 'conductores' ? 'Conductor' : 'Usuario',
+                    coleccionOrigen: destinoInfo.primario.colName,
                     tipo: 'transferencia',
                     tipoOperacion: 'TRANSFERENCIA',
                     monto: montoNumerico,

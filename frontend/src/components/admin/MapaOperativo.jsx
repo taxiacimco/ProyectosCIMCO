@@ -1,6 +1,6 @@
-// Versión Arquitectura: V20.6 - Consumo de connectionStatus para Telemetría de Socket en Cold Start
+// Versión Arquitectura: V20.7 - Alineación canónica de lectura de saldo (data?.billetera?.saldo) en Firestore
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\components\admin\MapaOperativo.jsx
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\components\admin\MapaOperativo.jsx
  * Misión: Renderizado táctico de mapa interactivo con clustering, monitoreo de estado de socket (connectionStatus)
  *         durante cold start y limpieza garantizada de instancias de Leaflet al desmontar en React 18/Vite.
  * UI Standard: CIMCO-UI V9.3 Pure Glassmorphism.
@@ -143,7 +143,7 @@ const MapaOperativo = ({ cooperativaFiltro = null, coordenadasCentro = [9.715, -
                             placa: data?.placa || data?.vehiculo || 'S/P',
                             numeroInterno: data?.numeroInterno || data?.interno || 'S/I',
                             cooperativa: data?.cooperativa || data?.empresa || 'S/C',
-                            saldo: Number(data?.saldo ?? data?.wallet?.saldo ?? 0),
+                            saldo: Number(data?.billetera?.saldo ?? data?.saldoWallet ?? data?.saldo ?? data?.wallet?.saldo ?? data?.balance ?? 0),
                             lat,
                             lng,
                             origenReporte: 'FIRESTORE'
