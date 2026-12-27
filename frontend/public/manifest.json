@@ -1,0 +1,22 @@
+{
+  "name": "Taxia CIMCO - La Jagua de Ibirico",
+  "short_name": "Taxia CIMCO",
+  "description": "Plataforma de transporte y despacho Taxia CIMCO",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#121214",
+  "theme_color": "#000000",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/assets/pwa-icons/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/assets/pwa-icons/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
