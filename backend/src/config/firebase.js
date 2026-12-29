@@ -1,4 +1,4 @@
-// Versión Arquitectura: V5.0 - Desactivación Forzada de Emulador Local para Conexión Directa a Firebase Cloud
+// Versión Arquitectura: V5.1 - Eliminación de fallback asíncrono readFile y guarda segura en exportación de Firestore
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\config\firebase.js
  * Misión: Configuración del Firebase Admin SDK apuntando a /config/serviceAccountKey.json,
@@ -8,7 +8,6 @@
 import admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { readFileSync } from 'fs';
-import { readFile } from 'fs/promises';
 import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -36,14 +35,14 @@ export const FIRESTORE_PATHS = {
 if (!admin.apps.length) {
     console.log("📡 [CIMCO-CONFIG] Inicializando Firebase Admin SDK con Credenciales de Producción Cloud...");
     const serviceAccountPath = process.env.GOOGLE_APPLICATION_CREDENTIALS || resolve(__dirname, '..', '..', 'config', 'serviceAccountKey.json');
-    
+
     try {
         admin.initializeApp({
             credential: admin.credential.applicationDefault(),
             projectId: process.env.FIREBASE_PROJECT_ID || process.env.CIMCO_PROJECT_ID || 'pelagic-chalice-467818-e1'
         });
     } catch (e) {
-        // Fallback directo cargando el JSON físico desde backend/config/serviceAccountKey.json
+        // Fallback síncrono directo cargando el JSON físico desde backend/config/serviceAccountKey.json
         try {
             const serviceAccount = JSON.parse(readFileSync(serviceAccountPath, 'utf8'));
             admin.initializeApp({
@@ -51,25 +50,16 @@ if (!admin.apps.length) {
                 projectId: process.env.FIREBASE_PROJECT_ID || process.env.CIMCO_PROJECT_ID || 'pelagic-chalice-467818-e1'
             });
         } catch (err) {
-            readFile(serviceAccountPath, 'utf8')
-                .then((data) => {
-                    const serviceAccountAsync = JSON.parse(data);
-                    if (!admin.apps.length) {
-                        admin.initializeApp({
-                            credential: admin.credential.cert(serviceAccountAsync),
-                            projectId: process.env.FIREBASE_PROJECT_ID || process.env.CIMCO_PROJECT_ID || 'pelagic-chalice-467818-e1'
-                        });
-                    }
-                })
-                .catch((asyncErr) => {
-                    console.error("🚨 [CIMCO-FIREBASE-ERROR] No se pudo inicializar Firebase Admin SDK:", asyncErr?.message || asyncErr);
-                });
+            console.error(
+                `🚨 [CIMCO-FIREBASE-ERROR] No se pudo inicializar Firebase Admin SDK (ruta: ${serviceAccountPath}):`,
+                err?.message || err
+            );
         }
     }
 }
 
 // 📡 Instanciación e Inyección de la base de datos para soporte de doble firma de exportación
-export const db = admin.firestore();
+export const db = admin.apps.length ? admin.firestore() : null;
 export const dbFirestore = db;
 
 /**

@@ -1,4 +1,4 @@
-// Versión Arquitectura: V12.2 - Sincronización Financiera con Validación de Identidad y Purga Defensiva 401
+// Versión Arquitectura: V12.3 - Sincronización Financiera Resiliente (Sin Logout Agresivo por Falso 401 en Verificación Auxiliar)
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '@/hooks/useAuth';
 import { db, FIRESTORE_PATHS } from '@/config/firebase';
@@ -88,19 +88,22 @@ const WalletMototaxi = () => {
             }
         );
 
-        // 2. Verificación complementaria vía API REST con captura explícita de estado 401
+        // 2. Verificación complementaria vía API REST (modo no destructivo ante 401 temporal)
         const verificarUsuarioApi = async () => {
             try {
                 const res = await api.get(`/conductores/verificar/${conductorUid}`);
                 if (res?.data?.success === false) {
-                    handlePurgaSesion("⚠️ Usuario no válido según la verificación del servidor.");
+                    if (logger && typeof logger.warn === 'function') {
+                        logger.warn("⚠️ [CIMCO-REST-CHECK] El servidor reportó verificación negativa para el conductor.");
+                    }
+                    setErrorUsuario("Verificación de cuenta pendiente en el servidor.");
                 }
             } catch (err) {
                 if (err?.response?.status === 401) {
-                    if (logger && typeof logger.error === 'function') {
-                        logger.error("🚨 [CIMCO-REST-401] Respuesta 401 Unauthorized capturada en API de cartera.");
+                    if (logger && typeof logger.warn === 'function') {
+                        logger.warn("⚠️ [CIMCO-REST-401] Respuesta 401 en verificación auxiliar de cartera. Se omite logout agresivo.");
                     }
-                    handlePurgaSesion("🔒 401 Unauthorized: Sesión extinta. Reinicie sesión para continuar.");
+                    setErrorUsuario("No se pudo verificar la cuenta con el servidor en este momento.");
                 }
             }
         };

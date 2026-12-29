@@ -1,4 +1,4 @@
-// Versión Arquitectura: V1.1 - Servicio de extracción de archivos multimedia y documentos con doble exportación ESM (Named + Default)
+// Versión Arquitectura: V1.2 - Limpieza de parámetro sin uso (body) en extractFiles manteniendo compatibilidad ESM (Named + Default)
 
 /**
  * Servicio de Utilidad para Procesamiento y Extracción de Archivos Adjuntos (Multer/Cloudinary)
@@ -10,10 +10,9 @@
  *
  * @param {Array|Object} [files] - Colección de archivos adjuntos generados por Multer (req.files).
  * @param {Object} [singleFile] - Objeto de archivo único procesado por Multer (req.file).
- * @param {Object} [body={}] - Payload del cuerpo de la petición (opcional).
  * @returns {Object} Diccionario clave-valor con los nombres de campo y las rutas/URLs correspondientes.
  */
-export const extractFiles = (files, singleFile, body = {}) => {
+export const extractFiles = (files, singleFile) => {
     const extracted = {};
 
     // 1. Procesamiento de archivo único (req.file)

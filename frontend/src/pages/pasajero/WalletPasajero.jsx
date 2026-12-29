@@ -1,4 +1,4 @@
-// Versión Arquitectura: V13.0 - Integración Hook Reactivo useWallet y Sincronización Automática de Saldo
+// Versión Arquitectura: V13.1 - Eliminación de re-suscripción onSnapshot, blindaje 401/auth y compatibilidad de props en modal e historial
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\pasajero\WalletPasajero.jsx
  * Misión: Proveer al pasajero una interfaz optimizada para consultar saldo y gestionar recargas vía WhatsApp Central
@@ -6,7 +6,7 @@
  * Estilo: CIMCO-UI V9.3 Dark Mode Premium Glassmorphism (Identidad Amarilla).
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '@/hooks/useAuth';
 import { useWallet } from '@/hooks/useWallet';
 import { db, FIRESTORE_PATHS } from '@/config/firebase';
@@ -20,16 +20,18 @@ const WalletPasajero = () => {
     const walletContext = useWallet();
 
     // Extracción defensiva del saldo provisto por el hook useWallet (escucha de eventos Sockets y WebSockets de actualización)
-    const saldoHook = typeof walletContext?.saldo === 'number' 
-        ? walletContext.saldo 
+    const saldoHook = typeof walletContext?.saldo === 'number'
+        ? walletContext.saldo
         : (typeof walletContext?.balance === 'number' ? walletContext.balance : null);
 
     const [balance, setBalance] = useState(0);
     const [errorReactor, setErrorReactor] = useState(null);
     const [isModalOpen, setIsModalOpen] = useState(false);
 
-    // Sincronización reactiva desde useWallet ante evento 'actualizar_saldo_pasajero'
+    // Ref para leer el último saldoHook dentro de onSnapshot sin re-suscribir el listener
+    const saldoHookRef = useRef(saldoHook);
     useEffect(() => {
+        saldoHookRef.current = saldoHook;
         if (typeof saldoHook === 'number' && !isNaN(saldoHook)) {
             setBalance(saldoHook);
         }
@@ -38,44 +40,40 @@ const WalletPasajero = () => {
     useEffect(() => {
         const uid = user?.uid || user?.id;
         if (!uid) return;
-        
+
         setErrorReactor(null);
 
         // Conexión unificada a la colección de finanzas consumiendo FIRESTORE_PATHS global con fallbacks
         const pathColeccion = FIRESTORE_PATHS?.wallets || FIRESTORE_PATHS?.billeteras || 'wallets';
-        
+
         const unsubscribe = onSnapshot(
-            doc(db, pathColeccion, uid), 
+            doc(db, pathColeccion, uid),
             (docRef) => {
+                const hookActual = saldoHookRef.current;
+                const tieneSaldoHook = typeof hookActual === 'number' && !isNaN(hookActual);
+
                 if (docRef.exists()) {
                     const data = docRef.data() || {};
-                    // Guardas anti-undefined y casteo numérico seguro
                     const saldoCalculado = Number(data?.balance ?? data?.saldo ?? 0);
                     const saldoValido = isNaN(saldoCalculado) ? 0 : saldoCalculado;
 
-                    // Dar prioridad a saldoHook si ya está activo y sincronizado, de lo contrario fallback al Snapshot
-                    setBalance(typeof saldoHook === 'number' && !isNaN(saldoHook) ? saldoHook : saldoValido);
-                } else {
-                    if (typeof saldoHook !== 'number' || isNaN(saldoHook)) {
-                        setBalance(0);
-                    }
+                    setBalance(tieneSaldoHook ? hookActual : saldoValido);
+                } else if (!tieneSaldoHook) {
+                    setBalance(0);
                 }
                 setErrorReactor(null);
-            }, 
+            },
             (error) => {
                 console.error("❌ [BILLETERA-REACTOR-ERROR] Fallo transaccional o rechazo de credenciales:", error);
-                
+
                 const errorCode = error?.code || '';
-                const errorMessage = String(error?.message || '').toLowerCase();
-                
-                // Detección de expiración de token, usuario inexistente o permisos denegados
-                const isSessionExpired = 
-                    errorCode === 'permission-denied' || 
+                const errorStatus = error?.status || error?.response?.status;
+
+                // Detección estricta de expiración de sesión o permisos denegados (sin falsos positivos por texto)
+                const isSessionExpired =
+                    errorCode === 'permission-denied' ||
                     errorCode === 'unauthenticated' ||
-                    errorMessage.includes('token') ||
-                    errorMessage.includes('expired') ||
-                    errorMessage.includes('unauthorized') ||
-                    errorMessage.includes('user-not-found');
+                    errorStatus === 401;
 
                 if (isSessionExpired) {
                     setErrorReactor("Sesión inválida o expirada. Cerrando sesión por seguridad...");
@@ -89,14 +87,27 @@ const WalletPasajero = () => {
                 }
             }
         );
-        
+
         return () => unsubscribe();
-    }, [user?.uid, user?.id, logout, saldoHook]);
+    }, [user?.uid, user?.id, logout]);
 
     const uidUsuario = user?.uid || user?.id;
 
     // Consolidación de saldo efectivo con prioridad al hook reactivo `useWallet`
     const saldoEfectivo = typeof saldoHook === 'number' && !isNaN(saldoHook) ? saldoHook : balance;
+
+    // Sincronización inmediata del saldo tras recarga exitosa en el modal
+    const handleRecargaExitosa = (nuevoSaldo) => {
+        const valorNumerico = Number(nuevoSaldo);
+        if (nuevoSaldo !== undefined && !isNaN(valorNumerico)) {
+            setBalance(valorNumerico);
+            if (typeof walletContext?.actualizarSaldo === 'function') {
+                walletContext.actualizarSaldo(valorNumerico);
+            } else if (typeof walletContext?.setSaldo === 'function') {
+                walletContext.setSaldo(valorNumerico);
+            }
+        }
+    };
 
     // Handlers para gestión de estado del modal
     const handleOpenModal = () => {
@@ -111,13 +122,13 @@ const WalletPasajero = () => {
         <div className="min-h-screen bg-[#09090b] text-zinc-100 p-4 md:p-8 font-mono antialiased flex flex-col items-center justify-center relative overflow-hidden">
             {/* Gradiente ambiental premium */}
             <div className="absolute top-[-10%] right-[-10%] w-[500px] h-[500px] bg-yellow-500/5 rounded-full blur-[130px] pointer-events-none" />
-            
+
             <div className="w-full max-w-4xl flex flex-col md:flex-row gap-6 relative z-10">
-                
+
                 {/* TARJETA DE BALANCE PRINCIPAL */}
                 <div className="flex-1 backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-3xl p-6 md:p-8 shadow-2xl flex flex-col justify-between relative overflow-hidden group transition-all duration-300 hover:border-white/10">
                     <div className="absolute top-0 right-0 w-40 h-40 bg-yellow-500/5 rounded-full blur-3xl pointer-events-none group-hover:bg-yellow-500/10 transition-all duration-500" />
-                    
+
                     <div className="relative z-10">
                         <div className="flex items-center justify-between border-b border-white/5 pb-4 mb-6">
                             <div className="flex items-center gap-3">
@@ -168,9 +179,9 @@ const WalletPasajero = () => {
                         <Activity size={18} className="text-yellow-500" />
                         <h3 className="text-xs font-bold uppercase tracking-widest text-zinc-300">Movimientos Recientes</h3>
                     </div>
-                    
+
                     <div className="flex-1 overflow-y-auto h-96 pr-2 custom-scrollbar">
-                        <TransactionHistory targetUid={uidUsuario} />
+                        <TransactionHistory usuarioId={uidUsuario} targetUid={uidUsuario} />
                     </div>
                 </div>
 
@@ -181,8 +192,12 @@ const WalletPasajero = () => {
                 <BilleteraPasajeroModal
                     isOpen={isModalOpen}
                     onClose={handleCloseModal}
-                    saldo={saldoEfectivo}
+                    usuarioId={uidUsuario}
                     usuario={user}
+                    saldoActual={saldoEfectivo}
+                    saldo={saldoEfectivo}
+                    onSuccess={handleRecargaExitosa}
+                    onRecargaCompletada={handleRecargaExitosa}
                 />
             )}
         </div>

@@ -1,4 +1,4 @@
-// Versión Arquitectura: V22.0 - Blindaje Saldo Real ($0 fallback), Idempotencia en Aceptación, Listener Atómico y Resiliencia Móvil
+// Versión Arquitectura: V22.1 - Blindaje Saldo Real ($0 fallback), Idempotencia, Listener Atómico, Resiliencia Móvil y Estandarización logger.info
 /**
  * Ubicación: frontend/src/pages/mototaxi/HomeMototaxi.jsx
  * Misión: Dashboard táctico para conductores de Mototaxi con telemetría GPS en tiempo real,
@@ -105,7 +105,7 @@ export default function HomeMototaxi() {
   // Monitoreo de red móvil (Online / Offline)
   useEffect(() => {
     const handleOnline = () => {
-      logger.log("🌐 [CIMCO-NETWORK] Conexión a red restablecida.");
+      logger.info("🌐 [CIMCO-NETWORK] Conexión a red restablecida.");
       setIsNetworkOnline(true);
     };
     const handleOffline = () => {
@@ -223,7 +223,7 @@ export default function HomeMototaxi() {
     if (geoWatchRef.current !== null) {
       navigator.geolocation.clearWatch(geoWatchRef.current);
       geoWatchRef.current = null;
-      logger.log("🛰️ [CIMCO-TELEMETRIA] Receptor GPS apagado de forma segura.");
+      logger.info("🛰️ [CIMCO-TELEMETRIA] Receptor GPS apagado de forma segura.");
     }
     const currentSocket = socketRef.current;
     if (currentSocket && (currentSocket.connected || isConnected)) {
@@ -237,7 +237,7 @@ export default function HomeMototaxi() {
         });
         currentSocket.emit('desactivar_conductor', { conductorId: currentUid });
       }
-      logger.log("📡 [CIMCO-SOCKET] Notificación de desactivación enviada al socket unificado.");
+      logger.info("📡 [CIMCO-SOCKET] Notificación de desactivación enviada al socket unificado.");
     }
   }, [isConnected]);
 
@@ -281,7 +281,7 @@ export default function HomeMototaxi() {
       return;
     }
 
-    logger.log('🛰️ [CIMCO-TELEMETRIA] Encendiendo receptor GPS...');
+    logger.info('🛰️ [CIMCO-TELEMETRIA] Encendiendo receptor GPS...');
 
     watchId = navigator.geolocation.watchPosition(
       (pos) => {
@@ -706,7 +706,7 @@ export default function HomeMototaxi() {
     const idempotencyKey = generarIdempotencyKey();
 
     try {
-      logger.log(`⚡ [ACID-DESPACHO] Reclamando viaje ID: ${idCorrecto} para Conductor: ${idConductorActual}`);
+      logger.info(`⚡ [ACID-DESPACHO] Reclamando viaje ID: ${idCorrecto} para Conductor: ${idConductorActual}`);
 
       const headers = {
         'X-Idempotency-Key': idempotencyKey
@@ -725,7 +725,7 @@ export default function HomeMototaxi() {
         }
         setServicioActivo(respuesta.data.viaje || { id: idCorrecto, ...solicitudViaje, estado: 'ACEPTADO' });
         setSolicitudViaje(null);
-        logger.log("✅ [ACID-DESPACHO] Viaje adjudicado y sincronizado con éxito.");
+        logger.info("✅ [ACID-DESPACHO] Viaje adjudicado y sincronizado con éxito.");
       }
     } catch (error) {
       logger.error("Error al aceptar viaje:", error);
@@ -826,7 +826,7 @@ export default function HomeMototaxi() {
   };
 
   const rechazarViaje = () => {
-    logger.log("👎 [CIMCO-RADAR] Operador rechaza visualmente la oferta.");
+    logger.info("👎 [CIMCO-RADAR] Operador rechaza visualmente la oferta.");
     setSolicitudViaje(null);
   };
 

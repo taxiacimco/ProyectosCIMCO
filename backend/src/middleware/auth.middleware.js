@@ -1,14 +1,18 @@
-// Versión Arquitectura: V17.8 - Exportación Nombrada esAdminCentralMiddleware y Retrocompatibilidad Unificada
+// Versión Arquitectura: V17.9 - Búsqueda Polimórfica Multi-Colección (Usuario -> Conductor -> Pasajero)
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\middleware\auth.middleware.js
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\backend\src\middleware\auth.middleware.js
  * Misión: Securización estricta de JWT, inspección de tokens, estandarización de cabecera Bearer (soporte puerto 3000 local), 
  *          telemetría de depuración para sincronización Vercel/Railway/Render, bypass local, 
- *          compatibilidad multipart/form-data, validación estricta de existencia actual de usuario en BD y emisión de respuestas HTTP 401 limpias.
+ *          compatibilidad multipart/form-data, validación estricta de existencia actual en BD (Usuario, Conductor, Pasajero)
+ *          y emisión de respuestas HTTP 401 limpias.
  * Integridad: Fusión Atómica. Preserva la retrocompatibilidad, normalización de payloads, guardas de seguridad y el manejo unificado de errores.
  */
 
 import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
 import Usuario from '#models/Usuario.js';
+import Conductor from '#models/Conductor.js';
+import Pasajero from '#models/Pasajero.js';
 
 // 🛡️ Normalización y sanitizado estricto de process.env.JWT_SECRET (Sanea comillas o espacios residuales comunes entre Vercel, Railway y Render)
 const rawSecret = process.env.JWT_SECRET ? process.env.JWT_SECRET.trim().replace(/^["']|["']$/g, '') : '';
@@ -41,6 +45,31 @@ const ROLES_PERMITIDOS = [
     'admin',
     'ceo'
 ];
+
+/**
+ * Helper interno: busca la identidad en Usuario -> Conductor -> Pasajero
+ * evitando CastError cuando idBúsqueda no es un ObjectId válido de MongoDB.
+ */
+const buscarEntidadPorId = async (idBúsqueda) => {
+    if (!idBúsqueda) return null;
+
+    const condiciones = [{ uid: idBúsqueda }];
+    if (mongoose.Types.ObjectId.isValid(idBúsqueda)) {
+        condiciones.unshift({ _id: idBúsqueda });
+    }
+    const filtro = { $or: condiciones };
+
+    let encontrado = await Usuario.findOne(filtro).select('-password');
+    if (encontrado) return { doc: encontrado, origenColeccion: 'usuarios' };
+
+    encontrado = await Conductor.findOne(filtro).select('-password');
+    if (encontrado) return { doc: encontrado, origenColeccion: 'conductores' };
+
+    encontrado = await Pasajero.findOne(filtro).select('-password');
+    if (encontrado) return { doc: encontrado, origenColeccion: 'pasajeros' };
+
+    return null;
+};
 
 /**
  * Middleware: Aduana Perimetral de Registro
@@ -195,24 +224,22 @@ export const verificarToken = async (req, res, next) => {
 
         const idBúsqueda = decodificado.id || decodificado._id || decodificado.uid;
         
-        // Búsqueda por _id o uid en la base de datos central
-        let usuarioEncontrado = null;
-        if (idBúsqueda) {
-            usuarioEncontrado = await Usuario.findOne({
-                $or: [{ _id: idBúsqueda }, { uid: idBúsqueda }]
-            }).select('-password');
-        }
+        // Búsqueda polimórfica en Usuario -> Conductor -> Pasajero
+        const resultado = await buscarEntidadPorId(idBúsqueda);
 
         // 🛡️ Validación explícita de existencia actual en BD y emisión de código 401 limpio
-        if (!usuarioEncontrado) {
+        if (!resultado || !resultado.doc) {
             return res.status(401).json({
                 success: false,
                 message: '❌ Acceso Denegado: El usuario no existe en la base de datos o su cuenta fue revocada.'
             });
         }
 
+        const usuarioEncontrado = resultado.doc;
+
         // Inyección unificada del payload del usuario sincronizando propiedades críticas (Anti-Undefined)
-        const rolEfectivo = (usuarioEncontrado.rol || usuarioEncontrado.role || decodificado.rol || decodificado.role || 'pasajero').toLowerCase();
+        const rolPorDefecto = resultado.origenColeccion === 'conductores' ? 'conductor' : 'pasajero';
+        const rolEfectivo = (usuarioEncontrado.rol || usuarioEncontrado.role || decodificado.rol || decodificado.role || rolPorDefecto).toLowerCase();
         const subrolEfectivo = usuarioEncontrado.subrol || decodificado.subrol || (rolEfectivo === 'conductor' ? 'mototaxi' : rolEfectivo);
         const levelEfectivo = usuarioEncontrado.access_level !== undefined 
             ? Number(usuarioEncontrado.access_level)
@@ -226,7 +253,8 @@ export const verificarToken = async (req, res, next) => {
             rol: rolEfectivo,
             role: rolEfectivo,
             subrol: subrolEfectivo,
-            access_level: levelEfectivo
+            access_level: levelEfectivo,
+            origenColeccion: resultado.origenColeccion
         };
 
         req.usuario = usuarioContexto;

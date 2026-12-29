@@ -1,4 +1,4 @@
-// Versión Arquitectura: V21.55 - Delegación de Escucha WebSockets a useWallet y Refresco Reactivo de Saldo
+// Versión Arquitectura: V21.56 - Integración api (Axios), navegación Historial y limpieza de sección billetera muerta
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\pasajero\HomePasajero.jsx
  * Misión: Interfaz táctica de transporte para pasajeros con visibilidad de mapa optimizada (OpenStreetMap),
@@ -10,7 +10,8 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { db, auth as firebaseAuth, FIRESTORE_PATHS } from '@/config/firebase'; 
+import { db, auth as firebaseAuth, FIRESTORE_PATHS } from '@/config/firebase';
+import api from '@/config/api';
 import { collection, onSnapshot, query, addDoc, serverTimestamp, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { useAuth } from '@/hooks/useAuth';
 import { useGpsGuard } from '@/hooks/useGpsGuard';
@@ -134,7 +135,6 @@ export default function HomePasajero() {
   const saldoHook = typeof walletContext?.saldo === 'number' 
     ? walletContext.saldo 
     : (typeof walletContext?.balance === 'number' ? walletContext.balance : null);
-  const recargarSaldoHook = walletContext?.recargarSaldo || walletContext?.recargar;
 
   // 🛡️ Integración Hook Perimetral de Monitoreo GPS y Guardas Anti-Undefined
   const { isGpsValid, showGpsModal, checkGpsStatus, coordenadasPasajero, reintentarGps } = useGpsGuard();
@@ -165,8 +165,7 @@ export default function HomePasajero() {
   const [mostrarModalCalificacion, setMostrarModalCalificacion] = useState(false);
   const [mensajeExpirado, setMensajeExpirado] = useState('');
   
-  // 🗲 Estados de la UI / Secciones dinámicas / Billetera
-  const [seccionActiva, setSeccionActiva] = useState('radar'); // 'radar' | 'billetera'
+  // 🗲 Estados de la UI / Perfil / Billetera Modal
   const [mostrarModalPerfil, setMostrarModalPerfil] = useState(false);
   const [isWalletOpen, setIsWalletOpen] = useState(false);
   
@@ -182,8 +181,6 @@ export default function HomePasajero() {
   const saldoEfectivo = typeof saldoHook === 'number'
     ? saldoHook
     : (typeof perfilFirestore.saldoBilletera === 'number' ? perfilFirestore.saldoBilletera : 0);
-
-  const [montoRecargaSimulada, setMontoRecargaSimulada] = useState('20000');
   
   const uidUsuario = user?.uid || user?.id || user?._id || 'ANÓNIMO';
   const idPasajeroCorto = String(uidUsuario).slice(0, 8);
@@ -409,42 +406,6 @@ export default function HomePasajero() {
     setMostrarModalPerfil(false);
   };
 
-  // 💰 Inyección de saldo simulando consola de administración Central
-  const handleRecargaAdministrativaCEO = async (e) => {
-    e.preventDefault();
-    const montoNum = parseFloat(montoRecargaSimulada);
-    if (isNaN(montoNum) || montoNum <= 0) return;
-
-    try {
-      if (typeof recargarSaldoHook === 'function') {
-        await recargarSaldoHook(montoNum);
-      } else {
-        const pathWallets = FIRESTORE_PATHS?.wallets || 'wallets';
-        const docRefWallet = doc(db, pathWallets, uidUsuario);
-        const nuevoSaldo = saldoEfectivo + montoNum;
-
-        await setDoc(docRefWallet, {
-          balance: nuevoSaldo,
-          saldo: nuevoSaldo,
-          usuarioId: uidUsuario,
-          ultimaRecargaCEO: serverTimestamp()
-        }, { merge: true });
-
-        const pathUsuarios = FIRESTORE_PATHS?.usuarios || 'usuarios';
-        const docRefUser = doc(db, pathUsuarios, uidUsuario);
-        await setDoc(docRefUser, {
-          saldoBilletera: nuevoSaldo,
-          balance: nuevoSaldo
-        }, { merge: true });
-      }
-
-      console.log(`🏦 [CEO-WALLET-INJECTION] Recarga atómica realizada con éxito. Sumado: +$${montoNum}`);
-    } catch (err) {
-      console.error("❌ [WALLET-ERROR] Falla crítica en pasarela de simulación:", err);
-      setErrorInterno("Error de red en el procesador de transacciones.");
-    }
-  };
-
   // 🚀 Lanzamiento e Inserción Atómica de Petición con Clasificación de Trayecto
   const handleSolicitarServicio = async (e) => {
     if (e) e.preventDefault();
@@ -525,21 +486,10 @@ export default function HomePasajero() {
       setEstadoViaje('BUSCANDO');
 
       try {
-        const apiHost = import.meta.env?.VITE_API_URL || '';
-        if (apiHost) {
-          const cleanApiHost = apiHost.replace(/\/+$/, '');
-          await fetch(`${cleanApiHost}/viajes/solicitar`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-            },
-            body: JSON.stringify({
-              viajeId: idGenerado,
-              ...payload
-            })
-          });
-        }
+        await api.post('/viajes/solicitar', {
+          viajeId: idGenerado,
+          ...payload
+        });
       } catch (apiErr) {
         console.warn("⚠️ [REST-API] No se pudo notificar al backend REST (usando fallback WebSocket/Firestore):", apiErr);
       }
@@ -759,455 +709,408 @@ export default function HomePasajero() {
             </div>
           )}
 
-          {/* CONTENIDO DINÁMICO POR SECCIÓN */}
-          {seccionActiva === 'radar' ? (
-            <div className="p-6 space-y-5 overflow-y-auto flex-1">
-              
-              {estadoViaje === 'IDLE' && (
-                <>
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-black uppercase tracking-wider text-amber-500 flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      CONFIGURAR NUEVA ORDEN
-                    </span>
-                  </div>
+          {/* CONTENIDO PRINCIPAL DEL RADAR */}
+          <div className="p-6 space-y-5 overflow-y-auto flex-1">
+            
+            {estadoViaje === 'IDLE' && (
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black uppercase tracking-wider text-amber-500 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    CONFIGURAR NUEVA ORDEN
+                  </span>
+                </div>
 
-                  <form onSubmit={handleSolicitarServicio} className="space-y-4">
-                    {/* 📍 UBICACIÓN GPS BLOQUEADA & DIRECCIÓN MANUAL DE RECOGIDA */}
-                    <div className="space-y-3">
-                      <div>
-                        <div className="flex justify-between items-center mb-1.5">
-                          <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
-                            UBICACIÓN GPS (BLOQUEADA)
-                          </label>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              try {
-                                const coords = await obtenerUbicacionHardware();
-                                setCoordenadas(coords);
-                              } catch (err) {
-                                setErrorInterno("No se logró recalibrar la señal GPS.");
-                              }
-                            }}
-                            className="text-[9px] font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 bg-emerald-500/10 px-2 py-0.5 rounded-md border border-emerald-500/20 transition-all cursor-pointer"
-                          >
-                            <Crosshair className="w-3 h-3" />
-                            <span>RECALIBRAR GPS</span>
-                          </button>
-                        </div>
-                        <div className="relative">
-                          <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-emerald-400">
-                            <MapPin className="w-4 h-4" />
-                          </div>
-                          <input
-                            type="text"
-                            readOnly
-                            disabled
-                            value={`Lat: ${coordenadas[0]?.toFixed(5) || 0}, Lng: ${coordenadas[1]?.toFixed(5) || 0} (GPS Fijado)`}
-                            className="w-full pl-10 pr-4 py-2.5 bg-slate-950/40 border border-emerald-500/30 rounded-xl text-xs text-emerald-400 font-mono font-medium cursor-not-allowed select-none"
-                          />
-                        </div>
-                      </div>
-
-                      <div>
-                        <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
-                          PUNTO DE RECOGIDA / REFERENCIA (MANUAL)
-                        </label>
-                        <div className="relative">
-                          <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-emerald-400">
-                            <Edit3 className="w-4 h-4" />
-                          </div>
-                          <input
-                            type="text"
-                            required
-                            placeholder="Ej: Cra 4 # 12-30 / Frente a la Tienda Don Pedro"
-                            value={origenManual}
-                            onChange={(e) => setOrigenManual(e.target.value)}
-                            className="w-full pl-10 pr-4 py-3 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 font-medium"
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* 🏁 DIRECCIÓN DE DESTINO */}
+                <form onSubmit={handleSolicitarServicio} className="space-y-4">
+                  {/* 📍 UBICACIÓN GPS BLOQUEADA & DIRECCIÓN MANUAL DE RECOGIDA */}
+                  <div className="space-y-3">
                     <div>
-                      <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
-                        DIRECCIÓN DE DESTINO
-                      </label>
+                      <div className="flex justify-between items-center mb-1.5">
+                        <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                          UBICACIÓN GPS (BLOQUEADA)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const coords = await obtenerUbicacionHardware();
+                              setCoordenadas(coords);
+                            } catch (err) {
+                              setErrorInterno("No se logró recalibrar la señal GPS.");
+                            }
+                          }}
+                          className="text-[9px] font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 bg-emerald-500/10 px-2 py-0.5 rounded-md border border-emerald-500/20 transition-all cursor-pointer"
+                        >
+                          <Crosshair className="w-3 h-3" />
+                          <span>RECALIBRAR GPS</span>
+                        </button>
+                      </div>
                       <div className="relative">
-                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-amber-500">
-                          <Navigation className="w-4 h-4 rotate-45" />
+                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-emerald-400">
+                          <MapPin className="w-4 h-4" />
                         </div>
                         <input
                           type="text"
-                          required
-                          placeholder="Ej: Barrio El Prado, Calle 8 # 15-20 / ¿A dónde vamos?"
-                          value={destinoText}
-                          onChange={(e) => setDestinoText(e.target.value)}
-                          className="w-full pl-10 pr-4 py-3 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500 font-medium"
+                          readOnly
+                          disabled
+                          value={`Lat: ${coordenadas[0]?.toFixed(5) || 0}, Lng: ${coordenadas[1]?.toFixed(5) || 0} (GPS Fijado)`}
+                          className="w-full pl-10 pr-4 py-2.5 bg-slate-950/40 border border-emerald-500/30 rounded-xl text-xs text-emerald-400 font-mono font-medium cursor-not-allowed select-none"
                         />
                       </div>
                     </div>
 
-                    {/* Selector Numérico de Pasajeros y Tarifa Propuesta */}
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
-                          PASAJEROS
-                        </label>
-                        <select
-                          value={numeroPasajeros}
-                          onChange={(e) => setNumeroPasajeros(Number(e.target.value))}
-                          className="w-full p-3 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-100 font-medium focus:outline-none focus:border-amber-500"
-                        >
-                          <option value={1}>1 Pasajero</option>
-                          <option value={2}>2 Pasajeros</option>
-                          <option value={3}>3 Pasajeros</option>
-                          <option value={4}>4 Pasajeros</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
-                          TARIFA PROPUESTA (COP)
-                        </label>
-                        <div className="relative">
-                          <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-amber-500 font-mono text-xs">$</span>
-                          <input
-                            type="number"
-                            required
-                            placeholder="Ej: 8000"
-                            value={tarifaPropuesta}
-                            onChange={(e) => {
-                              setTarifaPropuesta(e.target.value);
-                              setValorEstimado(Number(e.target.value) || 0);
-                            }}
-                            className="w-full pl-7 pr-3 py-3 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-500 font-mono focus:outline-none focus:border-amber-500"
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* 🚖 SELECCIÓN DE MODALIDAD ORGANIZADA (4 SERVICIOS - OPTIMIZADO py-2 text-xs) */}
                     <div>
                       <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
-                        MODALIDAD DE SERVICIO
+                        PUNTO DE RECOGIDA / REFERENCIA (MANUAL)
                       </label>
-                      <div className="grid grid-cols-2 gap-2">
-                        {/* 1. Mototaxi */}
-                        <button
-                          type="button"
-                          onClick={() => setTipoServicio('mototaxi')}
-                          className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
-                            tipoServicio === 'mototaxi'
-                              ? 'bg-amber-500/10 border-amber-500 text-amber-400 shadow-md shadow-amber-500/10'
-                              : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          <Bike className="w-4 h-4" />
-                          <span>MOTOTAXI</span>
-                        </button>
-
-                        {/* 2. Motoparrillero */}
-                        <button
-                          type="button"
-                          onClick={() => setTipoServicio('motoparrillero')}
-                          className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
-                            tipoServicio === 'motoparrillero'
-                              ? 'bg-amber-500/10 border-amber-500 text-amber-400 shadow-md shadow-amber-500/10'
-                              : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          <Users className="w-4 h-4" />
-                          <span>PARRILLERO</span>
-                        </button>
-
-                        {/* 3. Motocarga */}
-                        <button
-                          type="button"
-                          onClick={() => setTipoServicio('motocarga')}
-                          className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
-                            tipoServicio === 'motocarga'
-                              ? 'bg-amber-500/10 border-amber-500 text-amber-400 shadow-md shadow-amber-500/10'
-                              : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          <Package className="w-4 h-4" />
-                          <span>MOTOCARGA</span>
-                        </button>
-
-                        {/* 4. Servicio Intermunicipal */}
-                        <button
-                          type="button"
-                          onClick={() => setTipoServicio('intermunicipal')}
-                          className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
-                            tipoServicio === 'intermunicipal'
-                              ? 'bg-amber-500/10 border-amber-500 text-amber-400 shadow-md shadow-amber-500/10'
-                              : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          <Bus className="w-4 h-4" />
-                          <span>INTERMUNICIPAL</span>
-                        </button>
-                      </div>
-
-                      {/* 🚌 SUB-SELECTOR DE COOPERATIVAS (SOLO SI SE ELIGE INTERMUNICIPAL) */}
-                      {tipoServicio === 'intermunicipal' && (
-                        <div className="mt-3 p-3 rounded-xl bg-slate-950/80 border border-amber-500/30 animate-fadeIn">
-                          <label className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-400 mb-1.5 flex items-center gap-1">
-                            <Milestone className="w-3.5 h-3.5" /> COOPERATIVAS EN RANGO (&lt; 5 KM)
-                          </label>
-                          {cooperativasEnRango.length > 0 ? (
-                            <select
-                              value={cooperativaSeleccionada}
-                              onChange={(e) => setCooperativaSeleccionada(e.target.value)}
-                              className="w-full p-2.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-medium focus:outline-none focus:border-amber-500"
-                            >
-                              <option value="">-- Seleccionar Cooperativa --</option>
-                              {cooperativasEnRango.map((coop) => (
-                                <option key={coop.id} value={coop.nombre}>
-                                  {coop.nombre} ({coop.distancia.toFixed(1)} km)
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <div className="text-[10px] text-slate-400 font-mono bg-slate-900/60 p-2.5 rounded-lg border border-slate-800">
-                              ⚠️ No hay cooperativas intermunicipales registradas activas a menos de 5 km de tu posición GPS.
-                            </div>
-                          )}
+                      <div className="relative">
+                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-emerald-400">
+                          <Edit3 className="w-4 h-4" />
                         </div>
-                      )}
-                    </div>
-
-                    {/* Pasarela de Pago */}
-                    <div>
-                      <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
-                        PASARELA DE PAGO
-                      </label>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setMetodoPago('EFECTIVO')}
-                          className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border transition-all cursor-pointer ${
-                            metodoPago === 'EFECTIVO'
-                              ? 'bg-emerald-500/10 border-emerald-500 text-emerald-400'
-                              : 'bg-slate-950/60 border-slate-800 text-slate-400'
-                          }`}
-                        >
-                          <Wallet className="w-4 h-4" />
-                          <span>EFECTIVO</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setMetodoPago('BILLETERA')}
-                          className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border transition-all cursor-pointer ${
-                            metodoPago === 'BILLETERA'
-                              ? 'bg-emerald-500/10 border-emerald-500 text-emerald-400'
-                              : 'bg-slate-950/60 border-slate-800 text-slate-400'
-                          }`}
-                        >
-                          <Wallet className="w-4 h-4" />
-                          <span>BILLETERA (${saldoEfectivo.toLocaleString()})</span>
-                        </button>
+                        <input
+                          type="text"
+                          required
+                          placeholder="Ej: Cra 4 # 12-30 / Frente a la Tienda Don Pedro"
+                          value={origenManual}
+                          onChange={(e) => setOrigenManual(e.target.value)}
+                          className="w-full pl-10 pr-4 py-3 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 font-medium"
+                        />
                       </div>
                     </div>
-
-                    {/* Botón CTA Lanzar Solicitud */}
-                    <button
-                      type="submit"
-                      disabled={procesandoPeticion}
-                      className="w-full mt-2 py-4 px-6 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 active:scale-[0.99] text-slate-950 font-black text-xs uppercase tracking-wider rounded-2xl shadow-xl shadow-amber-500/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
-                    >
-                      {procesandoPeticion ? (
-                        <>
-                          <div className="w-4 h-4 border-2 border-slate-950 border-t-transparent rounded-full animate-spin" />
-                          <span>ESCANEAR CONDUCTORES EN ZONA...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Send className="w-4 h-4 fill-slate-950" />
-                          <span>LANZAR SOLICITUD DE VIAJE</span>
-                        </>
-                      )}
-                    </button>
-                  </form>
-                </>
-              )}
-
-              {/* BÚSQUEDA Y PANEL DE SUBASTA EN TIEMPO REAL */}
-              {estadoViaje === 'BUSCANDO' && (
-                <div className="space-y-4">
-                  {/* Radar de Búsqueda Activa */}
-                  <div className="p-5 rounded-2xl border border-amber-500/30 bg-slate-950/90 backdrop-blur-md relative overflow-hidden shadow-2xl flex flex-col items-center justify-center text-center">
-                    <div className="w-14 h-14 rounded-full bg-amber-500/10 flex items-center justify-center border border-amber-500/30 mb-3 shadow-lg shadow-amber-500/10">
-                      <Activity className="text-amber-400 animate-spin" size={24} />
-                    </div>
-                    <h3 className="text-xs font-black uppercase tracking-widest text-amber-400 mb-1">ESCANEAR CONDUCTORES EN ZONA...</h3>
-                    <p className="text-[10px] text-slate-400 uppercase tracking-wider font-mono max-w-[240px] leading-relaxed mb-4">
-                      Tu orden ha sido propagada a la red radial. Esperando propuestas económicas.
-                    </p>
-                    <button
-                      onClick={handleCancelarViaje}
-                      className="px-4 py-2 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 text-[10px] font-black uppercase tracking-widest transition-all duration-300 active:scale-95 cursor-pointer"
-                    >
-                      ABORTAR PETICIÓN
-                    </button>
                   </div>
 
-                  {/* 🏷️ PANEL FLOTANTE DE OFERTAS EN TIEMPO REAL */}
-                  <div className="p-4 rounded-2xl border border-amber-500/30 bg-slate-950/90 backdrop-blur-md space-y-3 shadow-2xl">
-                    <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
-                      <h3 className="text-xs font-black uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
-                        <Tag className="w-3.5 h-3.5" /> OFERTAS RECIBIDAS ({ofertas.length})
-                      </h3>
-                      <span className="text-[9px] font-mono text-emerald-400 animate-pulse">SUBASTA EN VIVO</span>
+                  {/* 🏁 DIRECCIÓN DE DESTINO */}
+                  <div>
+                    <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
+                      DIRECCIÓN DE DESTINO
+                    </label>
+                    <div className="relative">
+                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-amber-500">
+                        <Navigation className="w-4 h-4 rotate-45" />
+                      </div>
+                      <input
+                        type="text"
+                        required
+                        placeholder="Ej: Barrio El Prado, Calle 8 # 15-20 / ¿A dónde vamos?"
+                        value={destinoText}
+                        onChange={(e) => setDestinoText(e.target.value)}
+                        className="w-full pl-10 pr-4 py-3 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500 font-medium"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Selector Numérico de Pasajeros y Tarifa Propuesta */}
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
+                        PASAJEROS
+                      </label>
+                      <select
+                        value={numeroPasajeros}
+                        onChange={(e) => setNumeroPasajeros(Number(e.target.value))}
+                        className="w-full p-3 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-100 font-medium focus:outline-none focus:border-amber-500"
+                      >
+                        <option value={1}>1 Pasajero</option>
+                        <option value={2}>2 Pasajeros</option>
+                        <option value={3}>3 Pasajeros</option>
+                        <option value={4}>4 Pasajeros</option>
+                      </select>
                     </div>
 
-                    {ofertas.length === 0 ? (
-                      <div className="py-6 text-center text-[10px] text-slate-500 font-mono">
-                        Esperando que los conductores cercanos envíen propuestas de tarifa...
+                    <div>
+                      <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
+                        TARIFA PROPUESTA (COP)
+                      </label>
+                      <div className="relative">
+                        <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-amber-500 font-mono text-xs">$</span>
+                        <input
+                          type="number"
+                          required
+                          placeholder="Ej: 8000"
+                          value={tarifaPropuesta}
+                          onChange={(e) => {
+                            setTarifaPropuesta(e.target.value);
+                            setValorEstimado(Number(e.target.value) || 0);
+                          }}
+                          className="w-full pl-7 pr-3 py-3 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-100 placeholder-slate-500 font-mono focus:outline-none focus:border-amber-500"
+                        />
                       </div>
-                    ) : (
-                      <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
-                        {ofertas.map((oferta) => (
-                          <div 
-                            key={oferta.conductorId || oferta.ofertaId} 
-                            className="p-3 bg-slate-900/90 border border-slate-800 rounded-xl flex justify-between items-center hover:border-amber-500/40 transition-all"
+                    </div>
+                  </div>
+
+                  {/* 🚖 SELECCIÓN DE MODALIDAD ORGANIZADA (4 SERVICIOS - OPTIMIZADO py-2 text-xs) */}
+                  <div>
+                    <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
+                      MODALIDAD DE SERVICIO
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {/* 1. Mototaxi */}
+                      <button
+                        type="button"
+                        onClick={() => setTipoServicio('mototaxi')}
+                        className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
+                          tipoServicio === 'mototaxi'
+                            ? 'bg-amber-500/10 border-amber-500 text-amber-400 shadow-md shadow-amber-500/10'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Bike className="w-4 h-4" />
+                        <span>MOTOTAXI</span>
+                      </button>
+
+                      {/* 2. Motoparrillero */}
+                      <button
+                        type="button"
+                        onClick={() => setTipoServicio('motoparrillero')}
+                        className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
+                          tipoServicio === 'motoparrillero'
+                            ? 'bg-amber-500/10 border-amber-500 text-amber-400 shadow-md shadow-amber-500/10'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Users className="w-4 h-4" />
+                        <span>PARRILLERO</span>
+                      </button>
+
+                      {/* 3. Motocarga */}
+                      <button
+                        type="button"
+                        onClick={() => setTipoServicio('motocarga')}
+                        className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
+                          tipoServicio === 'motocarga'
+                            ? 'bg-amber-500/10 border-amber-500 text-amber-400 shadow-md shadow-amber-500/10'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Package className="w-4 h-4" />
+                        <span>MOTOCARGA</span>
+                      </button>
+
+                      {/* 4. Servicio Intermunicipal */}
+                      <button
+                        type="button"
+                        onClick={() => setTipoServicio('intermunicipal')}
+                        className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all cursor-pointer ${
+                          tipoServicio === 'intermunicipal'
+                            ? 'bg-amber-500/10 border-amber-500 text-amber-400 shadow-md shadow-amber-500/10'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Bus className="w-4 h-4" />
+                        <span>INTERMUNICIPAL</span>
+                      </button>
+                    </div>
+
+                    {/* 🚌 SUB-SELECTOR DE COOPERATIVAS (SOLO SI SE ELIGE INTERMUNICIPAL) */}
+                    {tipoServicio === 'intermunicipal' && (
+                      <div className="mt-3 p-3 rounded-xl bg-slate-950/80 border border-amber-500/30 animate-fadeIn">
+                        <label className="block text-[10px] font-extrabold uppercase tracking-wider text-amber-400 mb-1.5 flex items-center gap-1">
+                          <Milestone className="w-3.5 h-3.5" /> COOPERATIVAS EN RANGO (&lt; 5 KM)
+                        </label>
+                        {cooperativasEnRango.length > 0 ? (
+                          <select
+                            value={cooperativaSeleccionada}
+                            onChange={(e) => setCooperativaSeleccionada(e.target.value)}
+                            className="w-full p-2.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-medium focus:outline-none focus:border-amber-500"
                           >
-                            <div className="space-y-0.5">
-                              <p className="text-xs font-bold text-white flex items-center gap-1.5">
-                                <span>{oferta.nombre || 'Conductor'}</span>
-                                {oferta.calificacion && (
-                                  <span className="text-[10px] text-amber-400 font-mono">★ {oferta.calificacion}</span>
-                                )}
-                              </p>
-                              <p className="text-[10px] text-slate-400 font-mono">
-                                Vehículo: <span className="text-slate-200 uppercase">{oferta.vehiculo || oferta.placa || 'Moto'}</span>
-                              </p>
-                              <p className="text-xs font-black text-amber-400 font-mono">
-                                ${Number(oferta.tarifa || 0).toLocaleString()} COP
-                              </p>
-                            </div>
-                            <button
-                              onClick={() => handleAceptarOferta(oferta)}
-                              className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 text-[10px] font-black uppercase rounded-lg shadow-md shadow-emerald-500/20 transition-all cursor-pointer flex items-center gap-1"
-                            >
-                              <Check className="w-3 h-3 stroke-[3]" />
-                              <span>ACEPTAR</span>
-                            </button>
+                            <option value="">-- Seleccionar Cooperativa --</option>
+                            {cooperativasEnRango.map((coop) => (
+                              <option key={coop.id} value={coop.nombre}>
+                                {coop.nombre} ({coop.distancia.toFixed(1)} km)
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div className="text-[10px] text-slate-400 font-mono bg-slate-900/60 p-2.5 rounded-lg border border-slate-800">
+                            ⚠️ No hay cooperativas intermunicipales registradas activas a menos de 5 km de tu posición GPS.
                           </div>
-                        ))}
+                        )}
                       </div>
                     )}
                   </div>
-                </div>
-              )}
 
-              {/* SOLICITUD EXPIRADA */}
-              {estadoViaje === 'EXPIRADO' && (
-                <div className="p-6 rounded-2xl border border-amber-500/30 bg-amber-500/10 backdrop-blur-md relative overflow-hidden shadow-2xl flex flex-col items-center justify-center text-center py-8">
-                  <div className="w-14 h-14 rounded-full bg-amber-500/20 flex items-center justify-center border border-amber-500/40 mb-3 text-amber-400">
-                    <AlertTriangle size={28} />
-                  </div>
-                  <h3 className="text-xs font-black uppercase tracking-widest text-amber-400 mb-2">SOLICITUD EXPIRADA (60S)</h3>
-                  <p className="text-[11px] text-amber-200/90 font-mono leading-relaxed mb-6 max-w-[260px]">
-                    {mensajeExpirado || "Ningún conductor disponible aceptó la solicitud dentro del tiempo límite."}
-                  </p>
-                  <button
-                    onClick={handleReiniciarEstadoExpirado}
-                    className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-[10px] font-black uppercase tracking-widest transition-all duration-300 active:scale-95 shadow-lg cursor-pointer"
-                  >
-                    REINTENTAR SOLICITUD
-                  </button>
-                </div>
-              )}
-
-              {/* VIAJE ASIGNADO / EN TRÁNSITO */}
-              {(estadoViaje === 'ACEPTADO' || estadoViaje === 'EN_CAMINO' || estadoViaje === 'EN_VIAJE') && datosConductor && (
-                <div className="p-5 rounded-2xl border border-emerald-500/30 bg-slate-950/90 backdrop-blur-md relative overflow-hidden shadow-2xl flex flex-col gap-4">
-                  <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                    <div>
-                      <span className="text-[9px] font-black uppercase tracking-widest bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded">
-                        {estadoViaje === 'EN_VIAJE' ? 'TRÁNSITO ACTIVO' : 'UNIDAD ASIGNADA'}
-                      </span>
-                      <h4 className="text-xs font-black uppercase tracking-wider text-white mt-1.5">{datosConductor.nombre || 'Conductor Asignado'}</h4>
-                    </div>
-                    <div className="w-10 h-10 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center">
-                      <Bike className="text-emerald-400" size={20} />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3 bg-slate-900/60 p-3 rounded-xl border border-slate-800">
-                    <div>
-                      <p className="text-[8px] uppercase tracking-widest text-slate-400 font-bold">PLACA UNIDAD</p>
-                      <p className="text-xs font-black text-amber-400 font-mono tracking-wider uppercase mt-0.5">{datosConductor.placa || 'N/A'}</p>
-                    </div>
-                    <div>
-                      <p className="text-[8px] uppercase tracking-widest text-slate-400 font-bold">CELULAR</p>
-                      <p className="text-xs font-bold text-slate-200 font-mono mt-0.5">{datosConductor.telefono || 'N/A'}</p>
-                    </div>
-                  </div>
-
-                  {estadoViaje !== 'EN_VIAJE' && (
-                    <button
-                      onClick={handleCancelarViaje}
-                      className="w-full py-3 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 text-[10px] font-black uppercase tracking-widest transition-all duration-300 active:scale-95 cursor-pointer mt-1"
-                    >
-                      CANCELAR SERVICIO
-                    </button>
-                  )}
-                </div>
-              )}
-
-            </div>
-          ) : (
-            /* SECCIÓN BILLETERA SMART */
-            <div className="p-6 space-y-5 overflow-y-auto flex-1">
-              <div className="p-5 rounded-2xl bg-gradient-to-br from-slate-900 to-slate-950 border border-slate-800 shadow-xl relative overflow-hidden">
-                <div className="absolute top-0 right-0 w-24 h-24 bg-emerald-500/10 rounded-full blur-xl pointer-events-none" />
-                <div className="flex justify-between items-start">
+                  {/* Pasarela de Pago */}
                   <div>
-                    <p className="text-[9px] uppercase tracking-widest text-slate-400 font-bold">SALDO DISPONIBLE</p>
-                    <h3 className="text-2xl font-black text-emerald-400 mt-1 font-mono">${saldoEfectivo.toLocaleString()} COP</h3>
-                  </div>
-                  <Wallet className="text-slate-500" size={24} />
-                </div>
-                <div className="mt-6 pt-4 border-t border-slate-800/80 flex items-center justify-between text-[10px] text-slate-400 font-mono">
-                  <span>CUENTA SMART</span>
-                  <span className="text-slate-200 font-bold">CIMCO-{idPasajeroCorto.toUpperCase()}</span>
-                </div>
-              </div>
+                    <label className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
+                      PASARELA DE PAGO
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMetodoPago('EFECTIVO')}
+                        className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border transition-all cursor-pointer ${
+                          metodoPago === 'EFECTIVO'
+                            ? 'bg-emerald-500/10 border-emerald-500 text-emerald-400'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        <Wallet className="w-4 h-4" />
+                        <span>EFECTIVO</span>
+                      </button>
 
-              {/* SIMULADOR RECARGA CENTRAL */}
-              <div className="p-4 rounded-xl border border-amber-500/20 bg-amber-500/5">
-                <div className="flex items-center gap-2 text-amber-500 text-xs font-bold uppercase tracking-wider mb-2">
-                  <Banknote size={14} /> SIMULADOR PASARELA
-                </div>
-                <p className="text-[10px] text-slate-400 leading-normal mb-3">
-                  Inyecta saldo para pruebas de pago con Billetera Smart.
-                </p>
-                <form onSubmit={handleRecargaAdministrativaCEO} className="flex gap-2">
-                  <select 
-                    value={montoRecargaSimulada}
-                    onChange={(e) => setMontoRecargaSimulada(e.target.value)}
-                    className="bg-slate-950 border border-slate-800 rounded-lg p-2 text-xs font-mono text-slate-200 focus:outline-none"
-                  >
-                    <option value="10000">$10,000</option>
-                    <option value="20000">$20,000</option>
-                    <option value="50000">$50,000</option>
-                  </select>
+                      <button
+                        type="button"
+                        onClick={() => setMetodoPago('BILLETERA')}
+                        className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border transition-all cursor-pointer ${
+                          metodoPago === 'BILLETERA'
+                            ? 'bg-emerald-500/10 border-emerald-500 text-emerald-400'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        <Wallet className="w-4 h-4" />
+                        <span>BILLETERA (${saldoEfectivo.toLocaleString()})</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Botón CTA Lanzar Solicitud */}
                   <button
                     type="submit"
-                    className="flex-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black uppercase tracking-widest text-[10px] rounded-lg transition-all active:scale-95 flex items-center justify-center gap-1 cursor-pointer"
+                    disabled={procesandoPeticion}
+                    className="w-full mt-2 py-4 px-6 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 active:scale-[0.99] text-slate-950 font-black text-xs uppercase tracking-wider rounded-2xl shadow-xl shadow-amber-500/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
                   >
-                    RECARGAR
+                    {procesandoPeticion ? (
+                      <>
+                        <div className="w-4 h-4 border-2 border-slate-950 border-t-transparent rounded-full animate-spin" />
+                        <span>ESCANEAR CONDUCTORES EN ZONA...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4 fill-slate-950" />
+                        <span>LANZAR SOLICITUD DE VIAJE</span>
+                      </>
+                    )}
                   </button>
                 </form>
+              </>
+            )}
+
+            {/* BÚSQUEDA Y PANEL DE SUBASTA EN TIEMPO REAL */}
+            {estadoViaje === 'BUSCANDO' && (
+              <div className="space-y-4">
+                {/* Radar de Búsqueda Activa */}
+                <div className="p-5 rounded-2xl border border-amber-500/30 bg-slate-950/90 backdrop-blur-md relative overflow-hidden shadow-2xl flex flex-col items-center justify-center text-center">
+                  <div className="w-14 h-14 rounded-full bg-amber-500/10 flex items-center justify-center border border-amber-500/30 mb-3 shadow-lg shadow-amber-500/10">
+                    <Activity className="text-amber-400 animate-spin" size={24} />
+                  </div>
+                  <h3 className="text-xs font-black uppercase tracking-widest text-amber-400 mb-1">ESCANEAR CONDUCTORES EN ZONA...</h3>
+                  <p className="text-[10px] text-slate-400 uppercase tracking-wider font-mono max-w-[240px] leading-relaxed mb-4">
+                    Tu orden ha sido propagada a la red radial. Esperando propuestas económicas.
+                  </p>
+                  <button
+                    onClick={handleCancelarViaje}
+                    className="px-4 py-2 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 text-[10px] font-black uppercase tracking-widest transition-all duration-300 active:scale-95 cursor-pointer"
+                  >
+                    ABORTAR PETICIÓN
+                  </button>
+                </div>
+
+                {/* 🏷️ PANEL FLOTANTE DE OFERTAS EN TIEMPO REAL */}
+                <div className="p-4 rounded-2xl border border-amber-500/30 bg-slate-950/90 backdrop-blur-md space-y-3 shadow-2xl">
+                  <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
+                    <h3 className="text-xs font-black uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                      <Tag className="w-3.5 h-3.5" /> OFERTAS RECIBIDAS ({ofertas.length})
+                    </h3>
+                    <span className="text-[9px] font-mono text-emerald-400 animate-pulse">SUBASTA EN VIVO</span>
+                  </div>
+
+                  {ofertas.length === 0 ? (
+                    <div className="py-6 text-center text-[10px] text-slate-500 font-mono">
+                      Esperando que los conductores cercanos envíen propuestas de tarifa...
+                    </div>
+                  ) : (
+                    <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
+                      {ofertas.map((oferta) => (
+                        <div 
+                          key={oferta.conductorId || oferta.ofertaId} 
+                          className="p-3 bg-slate-900/90 border border-slate-800 rounded-xl flex justify-between items-center hover:border-amber-500/40 transition-all"
+                        >
+                          <div className="space-y-0.5">
+                            <p className="text-xs font-bold text-white flex items-center gap-1.5">
+                              <span>{oferta.nombre || 'Conductor'}</span>
+                              {oferta.calificacion && (
+                                <span className="text-[10px] text-amber-400 font-mono">★ {oferta.calificacion}</span>
+                              )}
+                            </p>
+                            <p className="text-[10px] text-slate-400 font-mono">
+                              Vehículo: <span className="text-slate-200 uppercase">{oferta.vehiculo || oferta.placa || 'Moto'}</span>
+                            </p>
+                            <p className="text-xs font-black text-amber-400 font-mono">
+                              ${Number(oferta.tarifa || 0).toLocaleString()} COP
+                            </p>
+                          </div>
+                          <button
+                            onClick={() => handleAceptarOferta(oferta)}
+                            className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 text-[10px] font-black uppercase rounded-lg shadow-md shadow-emerald-500/20 transition-all cursor-pointer flex items-center gap-1"
+                          >
+                            <Check className="w-3 h-3 stroke-[3]" />
+                            <span>ACEPTAR</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            )}
+
+            {/* SOLICITUD EXPIRADA */}
+            {estadoViaje === 'EXPIRADO' && (
+              <div className="p-6 rounded-2xl border border-amber-500/30 bg-amber-500/10 backdrop-blur-md relative overflow-hidden shadow-2xl flex flex-col items-center justify-center text-center py-8">
+                <div className="w-14 h-14 rounded-full bg-amber-500/20 flex items-center justify-center border border-amber-500/40 mb-3 text-amber-400">
+                  <AlertTriangle size={28} />
+                </div>
+                <h3 className="text-xs font-black uppercase tracking-widest text-amber-400 mb-2">SOLICITUD EXPIRADA (60S)</h3>
+                <p className="text-[11px] text-amber-200/90 font-mono leading-relaxed mb-6 max-w-[260px]">
+                  {mensajeExpirado || "Ningún conductor disponible aceptó la solicitud dentro del tiempo límite."}
+                </p>
+                <button
+                  onClick={handleReiniciarEstadoExpirado}
+                  className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-[10px] font-black uppercase tracking-widest transition-all duration-300 active:scale-95 shadow-lg cursor-pointer"
+                >
+                  REINTENTAR SOLICITUD
+                </button>
+              </div>
+            )}
+
+            {/* VIAJE ASIGNADO / EN TRÁNSITO */}
+            {(estadoViaje === 'ACEPTADO' || estadoViaje === 'EN_CAMINO' || estadoViaje === 'EN_VIAJE') && datosConductor && (
+              <div className="p-5 rounded-2xl border border-emerald-500/30 bg-slate-950/90 backdrop-blur-md relative overflow-hidden shadow-2xl flex flex-col gap-4">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div>
+                    <span className="text-[9px] font-black uppercase tracking-widest bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded">
+                      {estadoViaje === 'EN_VIAJE' ? 'TRÁNSITO ACTIVO' : 'UNIDAD ASIGNADA'}
+                    </span>
+                    <h4 className="text-xs font-black uppercase tracking-wider text-white mt-1.5">{datosConductor.nombre || 'Conductor Asignado'}</h4>
+                  </div>
+                  <div className="w-10 h-10 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center">
+                    <Bike className="text-emerald-400" size={20} />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 bg-slate-900/60 p-3 rounded-xl border border-slate-800">
+                  <div>
+                    <p className="text-[8px] uppercase tracking-widest text-slate-400 font-bold">PLACA UNIDAD</p>
+                    <p className="text-xs font-black text-amber-400 font-mono tracking-wider uppercase mt-0.5">{datosConductor.placa || 'N/A'}</p>
+                  </div>
+                  <div>
+                    <p className="text-[8px] uppercase tracking-widest text-slate-400 font-bold">CELULAR</p>
+                    <p className="text-xs font-bold text-slate-200 font-mono mt-0.5">{datosConductor.telefono || 'N/A'}</p>
+                  </div>
+                </div>
+
+                {estadoViaje !== 'EN_VIAJE' && (
+                  <button
+                    onClick={handleCancelarViaje}
+                    className="w-full py-3 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 text-[10px] font-black uppercase tracking-widest transition-all duration-300 active:scale-95 cursor-pointer mt-1"
+                  >
+                    CANCELAR SERVICIO
+                  </button>
+                )}
+              </div>
+            )}
+
+          </div>
 
           {/* Consola de Estado Radial Inferior Compacta con Dot Pulsante */}
           <div className="p-2.5 bg-slate-950 border-t border-slate-800/80 flex items-center justify-between text-[10px] text-slate-400">
@@ -1301,20 +1204,26 @@ export default function HomePasajero() {
 
       {/* ---------------- BARRA DE NAVEGACIÓN INFERIOR COEXISTENTE ---------------- */}
       <footer className="fixed bottom-0 left-0 w-full backdrop-blur-md bg-slate-900/90 border-t border-slate-800 p-2.5 flex justify-around items-center z-[1000]">
-        <button 
-          onClick={() => setSeccionActiva('radar')}
-          className={`flex flex-col items-center gap-1 transition-all cursor-pointer ${seccionActiva === 'radar' ? 'text-amber-500 scale-105 font-bold' : 'text-slate-500'}`}
+        <button
+          type="button"
+          onClick={() => navigate('/pasajero')}
+          className="flex flex-col items-center gap-1 transition-all cursor-pointer text-amber-500 scale-105 font-bold"
         >
           <Navigation size={18} />
           <span className="text-[9px] uppercase tracking-wider font-mono">Radar</span>
         </button>
-        <button className="text-slate-600 flex flex-col items-center gap-1 opacity-40 cursor-not-allowed">
+        <button
+          type="button"
+          onClick={() => navigate('/pasajero/historial')}
+          className="flex flex-col items-center gap-1 transition-all cursor-pointer text-slate-400 hover:text-amber-400"
+        >
           <Clock size={18} />
           <span className="text-[9px] uppercase tracking-wider font-mono">Historial</span>
         </button>
-        <button 
+        <button
+          type="button"
           onClick={() => setIsWalletOpen(true)}
-          className={`flex flex-col items-center gap-1 transition-all cursor-pointer text-emerald-400 hover:text-emerald-300 font-bold`}
+          className="flex flex-col items-center gap-1 transition-all cursor-pointer text-emerald-400 hover:text-emerald-300 font-bold"
         >
           <Wallet size={18} />
           <span className="text-[9px] uppercase tracking-wider font-mono">Billetera</span>

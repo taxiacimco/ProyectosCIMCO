@@ -1,12 +1,10 @@
-// Versión Arquitectura: V13.0 - Sincronización de Captura 401 con Purga de Sesión Defensiva y Fallback Resiliente NoSQL
+// Versión Arquitectura: V13.1 - Blindaje estricto HTTP 401, fallback 'viajes' unificado y claves deterministas en lista
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\pasajero\HistorialViajes.jsx
  * Misión: Renderizar el historial operativo del pasajero consumiendo la API REST de Express/MongoDB
  *        con fallback resiliente a Firestore, mitigación automática de índices NoSQL faltantes y
- *        blindaje de sesión con captura explícita de error 401.
+ *        blindaje de sesión con captura explícita de error HTTP 401.
  * Estilo: CIMCO-UI V9.3 Dark Mode Premium Glassmorphism (Identidad Amarilla).
- * Ajuste V13.0: Captura explícita de respuestas HTTP 401/No autorizado con purga de sesión defensiva
- *               sincronizada con los módulos de conductor, manteniendo degradación fluida a Firestore.
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -32,10 +30,10 @@ const HistorialViajes = () => {
         return data?.direccion || data?.address || data?.nombre || "S/D";
     };
 
-    const normalizeViaje = (payload) => {
+    const normalizeViaje = (payload, index = 0) => {
         const rawPay = payload || {};
         return {
-            id: rawPay.id || rawPay._id || Math.random().toString(36).substring(2, 9),
+            id: rawPay.id || rawPay._id || rawPay.viajeId || `viaje-${index}`,
             ...rawPay,
             estado: rawPay?.estado || 'COMPLETADO',
             metodoPago: (rawPay?.metodoPago || rawPay?.paymentMethod || 'EFECTIVO').toUpperCase(),
@@ -67,7 +65,7 @@ const HistorialViajes = () => {
             const rawViajes = response?.data?.viajes || (Array.isArray(response?.data) ? response.data : null);
 
             if (rawViajes && Array.isArray(rawViajes)) {
-                const listaNormalizada = rawViajes.map(normalizeViaje);
+                const listaNormalizada = rawViajes.map((item, idx) => normalizeViaje(item, idx));
                 setViajes(listaNormalizada);
                 setLoading(false);
                 return;
@@ -76,23 +74,12 @@ const HistorialViajes = () => {
         } catch (restErr) {
             console.warn("⚠️ [CIMCO-HISTORIAL-REST] Fallo en API REST Express, evaluando diagnóstico de error:", restErr?.message || restErr);
 
-            // Captura explícita de HTTP 401 / Expiración de Token con Purga de Sesión Defensiva
+            // Captura estricta de HTTP 401 (evita falsos logouts por 403 o mensajes de error genéricos)
             const status = restErr?.response?.status;
-            const errorMessage = String(restErr?.message || '').toLowerCase();
-            const responseMessage = String(restErr?.response?.data?.message || '').toLowerCase();
-
-            const isUnauthorized = 
-                status === 401 || 
-                status === 403 || 
-                errorMessage.includes('401') || 
-                errorMessage.includes('unauthorized') || 
-                errorMessage.includes('token') ||
-                responseMessage.includes('token') ||
-                responseMessage.includes('unauthorized') ||
-                responseMessage.includes('expirad');
+            const isUnauthorized = status === 401;
 
             if (isUnauthorized) {
-                console.error("❌ [CIMCO-HISTORIAL-AUTH] Intercepción de error 401/No Autorizado. Iniciando purga de sesión.");
+                console.error("❌ [CIMCO-HISTORIAL-AUTH] Intercepción de error HTTP 401. Iniciando purga de sesión.");
                 setError("Sesión expirada o no autorizada. Cerrando sesión por seguridad...");
                 setLoading(false);
                 if (typeof logout === 'function') {
@@ -100,13 +87,13 @@ const HistorialViajes = () => {
                         logout();
                     }, 1500);
                 }
-                return; // Cancelar ejecución para prevenir fallback con token corrupto
+                return; // Cancelar ejecución para prevenir fallback con token inválido
             }
         }
 
         // 🔄 2. FALLBACK SECUNDARIO: CONSULTA A FIRESTORE (Con inmunización de índice compuesto)
         try {
-            const pathColeccion = FIRESTORE_PATHS?.rides || FIRESTORE_PATHS?.viajes || 'rides';
+            const pathColeccion = FIRESTORE_PATHS?.viajes || 'viajes';
 
             // Intento con consulta ordenada (requiere índice compuesto en consola Firebase)
             try {
@@ -117,7 +104,7 @@ const HistorialViajes = () => {
                     orderBy('fechaCreacion', 'desc')
                 );
                 const snapshot = await getDocs(qIndexed);
-                const lista = snapshot.docs.map(doc => normalizeViaje({ id: doc.id, ...doc.data() }));
+                const lista = snapshot.docs.map((doc, idx) => normalizeViaje({ id: doc.id, ...doc.data() }, idx));
                 setViajes(lista);
                 setLoading(false);
                 return;
@@ -131,7 +118,7 @@ const HistorialViajes = () => {
                 );
                 const snapshot = await getDocs(qSimple);
                 let lista = snapshot.docs
-                    .map(doc => normalizeViaje({ id: doc.id, ...doc.data() }))
+                    .map((doc, idx) => normalizeViaje({ id: doc.id, ...doc.data() }, idx))
                     .filter(v => (v.estado || '').toUpperCase() === 'COMPLETADO');
 
                 // Ordenamiento en memoria por fecha descendente

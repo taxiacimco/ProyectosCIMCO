@@ -1,4 +1,4 @@
-// Versión Arquitectura: V5.0 - Sincronización Real de Usuarios y Billeteras con Firebase Admin SDK
+// Versión Arquitectura: V5.1 - Corrección updateUser en Firebase Auth y upsert seguro (merge) en Firestore
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\services\firebase.service.js
  * Misión: Centralizar los eventos de réplica y sincronización de usuarios (Auth / Firestore) 
@@ -21,7 +21,7 @@ export const syncAuthUser = async (data) => {
     const displayName = (data.nombre || data.fullName || data.nombreCompleto || '').toString().trim();
 
     if (!uidTarget && !emailTarget) {
-        console.warn("⚠️ [CIMCO-FIREBASE-SERVICE]syncAuthUser cancelado: Se requiere UID o Email.");
+        console.warn("⚠️ [CIMCO-FIREBASE-SERVICE] syncAuthUser cancelado: Se requiere UID o Email.");
         return null;
     }
 
@@ -54,7 +54,7 @@ export const syncAuthUser = async (data) => {
         if (authUser) {
             // Actualización de cuenta existente en Firebase Auth
             if (Object.keys(updateData).length > 0) {
-                authUser = await admin.auth().update(authUser.uid, updateData);
+                authUser = await admin.auth().updateUser(authUser.uid, updateData);
             }
             return authUser;
         } else {
@@ -185,10 +185,10 @@ export const updateFirestoreUser = async (uid, data, esPasajero = false, esCondu
             }
         });
 
-        // 1. Actualización en colección principal de usuarios
+        // 1. Actualización segura en colección principal de usuarios (merge evita error NOT_FOUND)
         const userCol = FIRESTORE_PATHS?.users || FIRESTORE_PATHS?.usuarios || 'usuarios';
         const userRef = db.collection(userCol).doc(targetUid);
-        batch.update(userRef, updatePayload);
+        batch.set(userRef, updatePayload, { merge: true });
 
         // 2. Actualización en colección de conductores si corresponde
         if (esConductor || data.rol === 'conductor' || data.rol === 'mototaxi') {
