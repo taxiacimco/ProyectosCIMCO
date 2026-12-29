@@ -1,4 +1,4 @@
-// Versión Arquitectura: V21.1 - Integración de Enrutador /api/caja (Libro de Caja y Gastos TAXIA)
+// Versión Arquitectura: V21.2 - Soporte CORS para cabecera x-conductor-id / X-Conductor-Id en POST /api/viajes/aceptar
 /**
  * Ubicación: backend/src/server.js
  * Misión: Orquestación segura del Nodo Central TAXIA CIMCO con validación estricta de entorno,
@@ -95,7 +95,7 @@ const isOriginAllowed = (origin, callback) => {
     return callback(new Error('Bloqueado por política CORS de CIMCO'));
 };
 
-// 📡 CONFIGURACIÓN MAESTRA DE CORS CON SOPORTE IDEMPOTENCIA (UUID v4)
+// 📡 CONFIGURACIÓN MAESTRA DE CORS CON SOPORTE IDEMPOTENCIA (UUID v4) Y x-conductor-id
 const corsOptions = {
     origin: isOriginAllowed,
     credentials: true,
@@ -111,7 +111,9 @@ const corsOptions = {
         'x-access-token',
         'x-token',
         'X-Idempotency-Key',
-        'x-idempotency-key'
+        'x-idempotency-key',
+        'x-conductor-id',
+        'X-Conductor-Id'
     ],
     exposedHeaders: [
         'X-Idempotency-Key',

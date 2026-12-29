@@ -1,4 +1,4 @@
-// Versión Arquitectura: V22.1 - Blindaje Saldo Real ($0 fallback), Idempotencia, Listener Atómico, Resiliencia Móvil y Estandarización logger.info
+// Versión Arquitectura: V22.2 - Unificación de tarifa/direcciones (HomePasajero V21.56) + Blindaje Saldo Real ($0 fallback)
 /**
  * Ubicación: frontend/src/pages/mototaxi/HomeMototaxi.jsx
  * Misión: Dashboard táctico para conductores de Mototaxi con telemetría GPS en tiempo real,
@@ -48,6 +48,32 @@ const generarIdempotencyKey = () => {
     return crypto.randomUUID();
   }
   return `ik_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
+};
+
+// 💰 Helper Unificado de Tarifa (Compatible con HomePasajero V21.56 + contratos legacy)
+const obtenerTarifaViaje = (v) => {
+  if (!v || typeof v !== 'object') return 0;
+  const raw =
+    v.tarifa ??
+    v.tarifaPropuesta ??
+    v.valorEstimado ??
+    v.valorTarifa ??
+    v.valor ??
+    v.precio ??
+    0;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? num : 0;
+};
+
+// 📍 Helpers Unificados de Origen / Destino
+const obtenerOrigenViaje = (v, fallback = 'Ubicación seleccionada') => {
+  if (!v || typeof v !== 'object') return fallback;
+  return v.origenDireccion || v.origenManual || v.origen || fallback;
+};
+
+const obtenerDestinoViaje = (v, fallback = '') => {
+  if (!v || typeof v !== 'object') return fallback;
+  return v.destinoDireccion || v.destinoTexto || v.destino || fallback;
 };
 
 const UMBRAL_MINIMO_COP = 2000;
@@ -533,7 +559,7 @@ export default function HomeMototaxi() {
       return;
     }
 
-    const valorCarrera = Number(carrera.valor || carrera.precio || 0);
+    const valorCarrera = obtenerTarifaViaje(carrera);
     const comisionRequerida = calcularComisionServicio(valorCarrera);
     if (saldoEfectivo < comisionRequerida) {
       setErrorInterno(`⚠️ Saldo insuficiente ($${saldoEfectivo.toLocaleString('es-CO')} COP) para cubrir la comisión ($${comisionRequerida.toLocaleString('es-CO')} COP).`);
@@ -784,7 +810,7 @@ export default function HomeMototaxi() {
           throw new Error("Lo sentimos, este servicio ya fue capturado por otra unidad.");
         }
 
-        const valorCarrera = Number(datosViaje.valor || datosViaje.precio || 0);
+        const valorCarrera = obtenerTarifaViaje(datosViaje);
         const comisionRequerida = calcularComisionServicio(valorCarrera);
         if (saldoEfectivo < comisionRequerida) {
           throw new Error("⚠️ Saldo insuficiente para cubrir la comisión de este servicio.");
@@ -983,20 +1009,20 @@ export default function HomeMototaxi() {
                 <div className="space-y-3 mb-6 text-left">
                   <p className="text-sm font-bold text-white flex items-center gap-2">
                     <User className="w-4 h-4 text-sky-400" />
-                    {servicioActivo.clienteNombre || 'Pasajero CIMCO'}
+                    {servicioActivo.clienteNombre || servicioActivo.nombrePasajero || 'Pasajero CIMCO'}
                   </p>
                   <p className="text-xs text-slate-300 flex items-start gap-2">
                     <MapPin className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                    <span><strong>Origen:</strong> {servicioActivo.origenDireccion || 'Ubicación seleccionada'}</span>
+                    <span><strong>Origen:</strong> {obtenerOrigenViaje(servicioActivo)}</span>
                   </p>
-                  {servicioActivo.destinoDireccion && (
+                  {obtenerDestinoViaje(servicioActivo) && (
                     <p className="text-xs text-slate-300 flex items-start gap-2">
                       <Navigation className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
-                      <span><strong>Destino:</strong> {servicioActivo.destinoDireccion}</span>
+                      <span><strong>Destino:</strong> {obtenerDestinoViaje(servicioActivo)}</span>
                     </p>
                   )}
                   <p className="text-lg font-mono font-bold text-emerald-400 pt-2">
-                    ${Number(servicioActivo.valor || 0).toLocaleString('es-CO')} COP
+                    ${obtenerTarifaViaje(servicioActivo).toLocaleString('es-CO')} COP
                   </p>
                 </div>
 
@@ -1038,11 +1064,11 @@ export default function HomeMototaxi() {
                   </span>
                 </div>
                 <div className="space-y-2 text-left mb-6">
-                  <p className="text-sm font-bold text-white">{solicitudViaje.origen || solicitudViaje.origenDireccion || 'Origen solicitado'}</p>
-                  {(solicitudViaje.destino || solicitudViaje.destinoDireccion) && (
-                    <p className="text-xs text-slate-300">Destino: {solicitudViaje.destino || solicitudViaje.destinoDireccion}</p>
+                  <p className="text-sm font-bold text-white">{obtenerOrigenViaje(solicitudViaje, 'Origen solicitado')}</p>
+                  {obtenerDestinoViaje(solicitudViaje) && (
+                    <p className="text-xs text-slate-300">Destino: {obtenerDestinoViaje(solicitudViaje)}</p>
                   )}
-                  <p className="text-xl font-mono font-bold text-emerald-400">${Number(solicitudViaje.valor || solicitudViaje.precio || 0).toLocaleString('es-CO')} COP</p>
+                  <p className="text-xl font-mono font-bold text-emerald-400">${obtenerTarifaViaje(solicitudViaje).toLocaleString('es-CO')} COP</p>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <button
@@ -1125,8 +1151,8 @@ export default function HomeMototaxi() {
                       {ofertasDisponibles.map((of) => (
                         <div key={of.id} className="bg-[#181920] p-3 rounded-xl border border-white/5 flex justify-between items-center">
                           <div className="text-xs">
-                            <p className="font-bold text-white">{of.origenDireccion || of.origen || 'Origen sin especificar'}</p>
-                            <p className="text-emerald-400 font-mono font-bold">${Number(of.valor || of.precio || 0).toLocaleString('es-CO')}</p>
+                            <p className="font-bold text-white">{obtenerOrigenViaje(of, 'Origen sin especificar')}</p>
+                            <p className="text-emerald-400 font-mono font-bold">${obtenerTarifaViaje(of).toLocaleString('es-CO')}</p>
                           </div>
                           <button
                             onClick={() => capturarOferta(of.id)}
@@ -1159,10 +1185,10 @@ export default function HomeMototaxi() {
                 {historial.map((item) => (
                   <div key={item.id} className="bg-[#181920] p-3 rounded-xl border border-white/5 flex justify-between items-center">
                     <div>
-                      <p className="text-xs font-bold text-white">{item.origenDireccion || item.origen || 'Carrera Local'}</p>
+                      <p className="text-xs font-bold text-white">{obtenerOrigenViaje(item, 'Carrera Local')}</p>
                       <p className="text-[10px] text-slate-400">{item.fechaCreacion ? new Date(item.fechaCreacion.seconds * 1000).toLocaleDateString() : 'Fecha reciente'}</p>
                     </div>
-                    <span className="text-xs font-mono font-bold text-emerald-400">${Number(item.valor || item.precio || 0).toLocaleString('es-CO')}</span>
+                    <span className="text-xs font-mono font-bold text-emerald-400">${obtenerTarifaViaje(item).toLocaleString('es-CO')}</span>
                   </div>
                 ))}
               </div>
