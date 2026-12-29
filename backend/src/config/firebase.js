@@ -1,13 +1,14 @@
-// Versión Arquitectura: V5.1 - Eliminación de fallback asíncrono readFile y guarda segura en exportación de Firestore
+// Versión Arquitectura: V5.2 - Prioridad FIREBASE_SERVICE_ACCOUNT (Render), validación existsSync local y eliminación de falso positivo applicationDefault()
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\config\firebase.js
- * Misión: Configuración del Firebase Admin SDK apuntando a /config/serviceAccountKey.json,
- *         conexión directa a la nube real de Firebase Cloud y auditoría centralizada en Firestore.
+ * Misión: Configuración del Firebase Admin SDK con soporte prioritario para credenciales JSON
+ *         en variables de entorno (Render/Producción), fallback seguro a /config/serviceAccountKey.json
+ *         (Desarrollo local), conexión directa a Firebase Cloud y auditoría centralizada en Firestore.
  */
 
 import admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -32,27 +33,65 @@ export const FIRESTORE_PATHS = {
 // process.env.FIRESTORE_EMULATOR_HOST = "127.0.0.1:8085";
 // process.env.FIREBASE_AUTH_EMULATOR_HOST = "127.0.0.1:8085";
 
+const projectIdConfig =
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.CIMCO_PROJECT_ID ||
+    'pelagic-chalice-467818-e1';
+
 if (!admin.apps.length) {
     console.log("📡 [CIMCO-CONFIG] Inicializando Firebase Admin SDK con Credenciales de Producción Cloud...");
-    const serviceAccountPath = process.env.GOOGLE_APPLICATION_CREDENTIALS || resolve(__dirname, '..', '..', 'config', 'serviceAccountKey.json');
 
-    try {
-        admin.initializeApp({
-            credential: admin.credential.applicationDefault(),
-            projectId: process.env.FIREBASE_PROJECT_ID || process.env.CIMCO_PROJECT_ID || 'pelagic-chalice-467818-e1'
-        });
-    } catch (e) {
-        // Fallback síncrono directo cargando el JSON físico desde backend/config/serviceAccountKey.json
+    const envServiceAccount =
+        process.env.FIREBASE_SERVICE_ACCOUNT ||
+        process.env.FIREBASE_SERVICE_ACCOUNT_KEY ||
+        null;
+
+    // Prioridad 1: Variable de entorno JSON (Render / Producción)
+    if (envServiceAccount) {
         try {
-            const serviceAccount = JSON.parse(readFileSync(serviceAccountPath, 'utf8'));
+            const serviceAccount = JSON.parse(envServiceAccount);
+            if (serviceAccount?.private_key && typeof serviceAccount.private_key === 'string') {
+                serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, '\n');
+            }
+
             admin.initializeApp({
                 credential: admin.credential.cert(serviceAccount),
-                projectId: process.env.FIREBASE_PROJECT_ID || process.env.CIMCO_PROJECT_ID || 'pelagic-chalice-467818-e1'
+                projectId: serviceAccount.project_id || projectIdConfig
             });
+            console.log(`✅ [CIMCO-FIREBASE] Inicializado desde variable de entorno (${serviceAccount.project_id || projectIdConfig}).`);
         } catch (err) {
             console.error(
-                `🚨 [CIMCO-FIREBASE-ERROR] No se pudo inicializar Firebase Admin SDK (ruta: ${serviceAccountPath}):`,
+                "🚨 [CIMCO-FIREBASE-ERROR] Fallo al parsear/inicializar FIREBASE_SERVICE_ACCOUNT:",
                 err?.message || err
+            );
+        }
+    } else {
+        // Prioridad 2: Archivo físico local (solo si existe en disco)
+        const serviceAccountPath =
+            process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+            resolve(__dirname, '..', '..', 'config', 'serviceAccountKey.json');
+
+        if (existsSync(serviceAccountPath)) {
+            try {
+                const serviceAccount = JSON.parse(readFileSync(serviceAccountPath, 'utf8'));
+                if (serviceAccount?.private_key && typeof serviceAccount.private_key === 'string') {
+                    serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, '\n');
+                }
+
+                admin.initializeApp({
+                    credential: admin.credential.cert(serviceAccount),
+                    projectId: serviceAccount.project_id || projectIdConfig
+                });
+                console.log(`✅ [CIMCO-FIREBASE] Inicializado desde archivo local (${serviceAccountPath}).`);
+            } catch (err) {
+                console.error(
+                    `🚨 [CIMCO-FIREBASE-ERROR] No se pudo inicializar Firebase Admin SDK desde archivo (${serviceAccountPath}):`,
+                    err?.message || err
+                );
+            }
+        } else {
+            console.warn(
+                `⚠️ [CIMCO-FIREBASE-WARN] Credenciales no disponibles: no se encontró FIREBASE_SERVICE_ACCOUNT ni el archivo (${serviceAccountPath}). Firestore quedará deshabilitado (db = null).`
             );
         }
     }
