@@ -1,11 +1,13 @@
-// Versión Arquitectura: V20.4 - Blindaje ObjectId/String en aceptarViaje (soporte IDs Firestore y uid) y trazabilidad comisiones V20.3
+// Versión Arquitectura: V20.5 - Soporte estado BUSCANDO y sincronización Firestore→MongoDB en aceptarViaje (sin falsos 409)
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\viajes\viaje.controller.js
  * Misión: Procesar flujos operativos, coordinación logística de viajes, control transaccional de estados,
  *         sincronización con Firestore y delegación contable a la capa de servicio centralizada.
- * Ajustes V20.4:
- *  - En `aceptarViaje`, se valida `mongoose.Types.ObjectId.isValid` para `conductorId` y `viajeId`,
- *    evitando CastError cuando el frontend envía IDs de Firestore (ej. 20 caracteres) o UIDs en texto.
+ * Ajustes V20.5:
+ *  - En `aceptarViaje`, se agrega el estado `BUSCANDO`/`buscando` al filtro atómico de MongoDB.
+ *  - Si el viaje no existe aún en MongoDB (ej. creado desde el cliente en Firestore), se verifica
+ *    directamente en `dbFirestore.collection('viajes').doc(viajeIdStr)` y, si está libre, se crea/sincroniza
+ *    en MongoDB dentro de la misma transacción ACID antes de responder 200 OK.
  */
 
 import crypto from 'crypto';
@@ -338,6 +340,9 @@ export const aceptarViaje = async (req, res, next) => {
         ? { $or: [{ _id: new mongoose.Types.ObjectId(viajeIdStr) }, { viajeId: viajeIdStr }] }
         : { viajeId: viajeIdStr };
 
+    const ESTADOS_DISPONIBLES_MONGODB = ['SOLICITADO', 'solicitado', 'OFERTADO', 'ofertado', 'BUSCANDO', 'buscando', 'PENDIENTE', 'pendiente'];
+    const ESTADOS_DISPONIBLES_FIRESTORE = ['BUSCANDO', 'SOLICITADO', 'OFERTADO', 'PENDIENTE'];
+
     const session = await mongoose.startSession();
     session.startTransaction();
 
@@ -376,10 +381,10 @@ export const aceptarViaje = async (req, res, next) => {
         }
 
         // 🔒 ATOMIC LOCK: Bloqueo transaccional soportando ObjectId (MongoDB) y viajeId string (Firestore)
-        const viajeAsignado = await Viaje.findOneAndUpdate(
+        let viajeAsignado = await Viaje.findOneAndUpdate(
             { 
                 ...filtroViajeBase, 
-                estado: { $in: ['SOLICITADO', 'solicitado', 'OFERTADO', 'ofertado'] } 
+                estado: { $in: ESTADOS_DISPONIBLES_MONGODB } 
             }, 
             { 
                 $set: { 
@@ -390,6 +395,49 @@ export const aceptarViaje = async (req, res, next) => {
             },
             { new: true, session }
         );
+
+        // 🔄 FALLBACK FIRESTORE → MONGODB: Si el viaje nació en Firestore y aún no estaba en MongoDB
+        if (!viajeAsignado && dbFirestore) {
+            const coleccionViajes = FIRESTORE_PATHS?.viajes || 'viajes';
+            const docSnap = await dbFirestore.collection(coleccionViajes).doc(viajeIdStr).get();
+
+            if (docSnap.exists) {
+                const fsData = docSnap.data() || {};
+                const estadoFs = String(fsData.estadoViaje || fsData.estado || '').toUpperCase();
+                const conductorExistenteFs = fsData.conductorId ? String(fsData.conductorId).trim() : null;
+
+                const disponibleEnFirestore =
+                    ESTADOS_DISPONIBLES_FIRESTORE.includes(estadoFs) &&
+                    (!conductorExistenteFs || conductorExistenteFs === conductorIdStr || conductorExistenteFs === String(conductor._id));
+
+                if (disponibleEnFirestore) {
+                    const pasajeroRef = fsData.pasajeroId || fsData.clienteId || null;
+                    const origenCoords = fsData.origenGps || fsData.coordenadasInicio || (typeof fsData.origen === 'object' ? fsData.origen : null);
+                    const destinoCoords = fsData.destinoGps || fsData.coordenadasDestino || (typeof fsData.destino === 'object' ? fsData.destino : null);
+                    const origenTexto = fsData.origenManual || (typeof fsData.origen === 'string' ? fsData.origen : '') || fsData.origenTexto || 'Origen';
+                    const destinoTexto = fsData.destinoTexto || (typeof fsData.destino === 'string' ? fsData.destino : '') || 'Destino';
+                    const tarifaValor = Number(fsData.tarifa ?? fsData.valorEstimado ?? fsData.tarifaPropuesta ?? fsData.valor ?? 0);
+
+                    const [viajeSincronizado] = await Viaje.create([{
+                        viajeId: viajeIdStr,
+                        pasajeroId: pasajeroRef,
+                        conductorId: conductor._id,
+                        origen: origenCoords,
+                        destino: destinoCoords,
+                        origenTexto,
+                        destinoTexto,
+                        tarifa: tarifaValor,
+                        valor: tarifaValor,
+                        metodoPago: fsData.metodoPago || fsData.pasarelaPago || 'EFECTIVO',
+                        tipoServicio: String(fsData.tipoServicio || fsData.modalidad || 'mototaxi').toLowerCase(),
+                        estado: 'aceptado',
+                        estadoViaje: 'ASIGNADO'
+                    }], { session });
+
+                    viajeAsignado = viajeSincronizado;
+                }
+            }
+        }
 
         if (!viajeAsignado) {
             await session.abortTransaction();
