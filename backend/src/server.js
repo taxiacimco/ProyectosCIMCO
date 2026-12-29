@@ -1,4 +1,4 @@
-// Versión Arquitectura: V21.2 - Soporte CORS para cabecera x-conductor-id / X-Conductor-Id en POST /api/viajes/aceptar
+// Versión Arquitectura: V21.3 - Corrección ruta importación error.middleware.js (singular) y soporte CORS x-conductor-id
 /**
  * Ubicación: backend/src/server.js
  * Misión: Orquestación segura del Nodo Central TAXIA CIMCO con validación estricta de entorno,
@@ -30,8 +30,8 @@ const walletRoutesExternal = walletModuleExternal?.default || walletModuleExtern
 // 🛡️ CARGA RESILIENTE DEL MIDDLEWARE DE ERRORES (ANTI-CRASH)
 let errorHandler = null;
 try {
-    const errorModule = await import('./middlewares/error.middleware.js').catch(() =>
-        import('#middlewares/error.middleware.js').catch(() => null)
+    const errorModule = await import('./middleware/error.middleware.js').catch(() =>
+        import('#middleware/error.middleware.js').catch(() => null)
     );
     errorHandler = errorModule?.default || errorModule?.errorHandler || null;
 } catch (importErr) {

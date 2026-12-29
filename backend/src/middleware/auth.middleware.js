@@ -1,4 +1,4 @@
-// Versión Arquitectura: V17.9 - Búsqueda Polimórfica Multi-Colección (Usuario -> Conductor -> Pasajero)
+// Versión Arquitectura: V18.0 - Búsqueda Polimórfica Ampliada (uid / userId / _id) y Telemetría de Diagnóstico 401
 /**
  * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\backend\src\middleware\auth.middleware.js
  * Misión: Securización estricta de JWT, inspección de tokens, estandarización de cabecera Bearer (soporte puerto 3000 local), 
@@ -53,10 +53,18 @@ const ROLES_PERMITIDOS = [
 const buscarEntidadPorId = async (idBúsqueda) => {
     if (!idBúsqueda) return null;
 
-    const condiciones = [{ uid: idBúsqueda }];
-    if (mongoose.Types.ObjectId.isValid(idBúsqueda)) {
-        condiciones.unshift({ _id: idBúsqueda });
+    const idStr = String(idBúsqueda).trim();
+    if (!idStr) return null;
+
+    const condiciones = [
+        { uid: idStr },
+        { userId: idStr }
+    ];
+
+    if (mongoose.Types.ObjectId.isValid(idStr)) {
+        condiciones.unshift({ _id: idStr });
     }
+
     const filtro = { $or: condiciones };
 
     let encontrado = await Usuario.findOne(filtro).select('-password');
@@ -229,6 +237,9 @@ export const verificarToken = async (req, res, next) => {
 
         // 🛡️ Validación explícita de existencia actual en BD y emisión de código 401 limpio
         if (!resultado || !resultado.doc) {
+            console.warn(
+                `⚠️ [CIMCO-AUTH-MISS] Identidad [${idBúsqueda}] no encontrada en colecciones [usuarios, conductores, pasajeros] | Ruta: ${req.method} ${req.originalUrl}`
+            );
             return res.status(401).json({
                 success: false,
                 message: '❌ Acceso Denegado: El usuario no existe en la base de datos o su cuenta fue revocada.'

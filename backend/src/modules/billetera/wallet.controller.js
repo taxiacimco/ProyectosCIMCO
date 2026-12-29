@@ -1,4 +1,4 @@
-// Versión Arquitectura: V4.3 - Unificación Canónica de Saldos (resolverSaldoUnificado) y Propagación Atómica ACID
+// Versión Arquitectura: V4.4 - Fix Path collision en projection de obtenerSaldo (eliminado 'billetera.saldo': 1)
 /**
  * Ubicación: backend/src/modules/billetera/wallet.controller.js
  * Misión: Controlador integral de billetera bajo sintaxis ES Modules nativa con transacciones atómicas ACID
@@ -154,7 +154,6 @@ export const obtenerSaldo = async (req, res) => {
                 saldoWallet: 1,
                 balance: 1,
                 billetera: 1,
-                'billetera.saldo': 1,
                 uid: 1
             }
         };

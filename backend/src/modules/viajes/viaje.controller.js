@@ -1,13 +1,11 @@
-// Versión Arquitectura: V20.3 - Trazabilidad comisionCobrada/tipoComision en Viaje y asiento HistorialSaldo de Despachador ($500 COP)
+// Versión Arquitectura: V20.4 - Blindaje ObjectId/String en aceptarViaje (soporte IDs Firestore y uid) y trazabilidad comisiones V20.3
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\viajes\viaje.controller.js
  * Misión: Procesar flujos operativos, coordinación logística de viajes, control transaccional de estados,
  *         sincronización con Firestore y delegación contable a la capa de servicio centralizada.
- * Ajustes V20.3:
- *  1. En `completarViaje` (pago en efectivo / else), se registra en `HistorialSaldo` el débito de comisión de $500 COP
- *     del despachador junto con `categoriaComision` ('FIJO_500') y `tipoServicio` ('despachador').
- *  2. Se agrega `categoriaComision` ('PORCENTAJE_10' | 'FIJO_500') y `tipoServicio` en el asiento de comisión del conductor.
- *  3. Se persisten `comisionCobrada` y `tipoComision` en el documento `Viaje` tanto en flujo Wallet como en Efectivo.
+ * Ajustes V20.4:
+ *  - En `aceptarViaje`, se valida `mongoose.Types.ObjectId.isValid` para `conductorId` y `viajeId`,
+ *    evitando CastError cuando el frontend envía IDs de Firestore (ej. 20 caracteres) o UIDs en texto.
  */
 
 import crypto from 'crypto';
@@ -329,11 +327,22 @@ export const aceptarViaje = async (req, res, next) => {
         return res.status(400).json({ success: false, message: 'ID de viaje y de conductor mandatorios.' });
     }
 
+    const viajeIdStr = String(viajeId).trim();
+    const conductorIdStr = String(conductorId).trim();
+
+    const filtroConductorBase = mongoose.Types.ObjectId.isValid(conductorIdStr)
+        ? { $or: [{ _id: new mongoose.Types.ObjectId(conductorIdStr) }, { uid: conductorIdStr }] }
+        : { uid: conductorIdStr };
+
+    const filtroViajeBase = mongoose.Types.ObjectId.isValid(viajeIdStr)
+        ? { $or: [{ _id: new mongoose.Types.ObjectId(viajeIdStr) }, { viajeId: viajeIdStr }] }
+        : { viajeId: viajeIdStr };
+
     const session = await mongoose.startSession();
     session.startTransaction();
 
     try {
-        const conductorPrevio = await Conductor.findById(conductorId).session(session);
+        const conductorPrevio = await Conductor.findOne(filtroConductorBase).session(session);
         if (!conductorPrevio) {
             await session.abortTransaction();
             session.endSession();
@@ -351,8 +360,8 @@ export const aceptarViaje = async (req, res, next) => {
         }
 
         const conductor = await Conductor.findOneAndUpdate(
-            { _id: conductorId, estadoOperativo: 'DISPONIBLE' }, 
-            { $set: { estado: 'busy', estadoOperativo: 'OCUPADO', viajeActualId: String(viajeId) } },
+            { _id: conductorPrevio._id, estadoOperativo: 'DISPONIBLE' }, 
+            { $set: { estado: 'busy', estadoOperativo: 'OCUPADO', viajeActualId: viajeIdStr } },
             { new: true, session }
         );
 
@@ -366,15 +375,15 @@ export const aceptarViaje = async (req, res, next) => {
             });
         }
 
-        // 🔒 ATOMIC LOCK: Bloqueo transaccional de concurrencia usando findOneAndUpdate con filtro de estado SOLICITADO
+        // 🔒 ATOMIC LOCK: Bloqueo transaccional soportando ObjectId (MongoDB) y viajeId string (Firestore)
         const viajeAsignado = await Viaje.findOneAndUpdate(
             { 
-                _id: viajeId, 
+                ...filtroViajeBase, 
                 estado: { $in: ['SOLICITADO', 'solicitado', 'OFERTADO', 'ofertado'] } 
             }, 
             { 
                 $set: { 
-                    conductorId: conductorId, 
+                    conductorId: conductor._id, 
                     estado: 'aceptado', 
                     estadoViaje: 'ASIGNADO' 
                 } 
@@ -396,16 +405,16 @@ export const aceptarViaje = async (req, res, next) => {
         session.endSession();
 
         // 🔄 SINCRONIZACIÓN ATÓMICA DE ESTADO EN FIRESTORE
-        await actualizarEstadoFirestore(String(viajeId), 'ASIGNADO', {
-            conductorId: String(conductorId)
+        await actualizarEstadoFirestore(viajeIdStr, 'ASIGNADO', {
+            conductorId: conductorIdStr
         });
 
         if (dbFirestore) {
             const coleccionConductores = FIRESTORE_PATHS?.conductores || 'conductores';
-            dbFirestore.collection(coleccionConductores).doc(String(conductorId)).update({
+            dbFirestore.collection(coleccionConductores).doc(conductorIdStr).update({
                 estado: 'busy',
                 estadoOperativo: 'OCUPADO',
-                viajeActualId: String(viajeId),
+                viajeActualId: viajeIdStr,
                 updatedAt: FieldValue.serverTimestamp()
             }).catch(e => console.error("🚨 Error diferido Firestore al actualizar conductor asignado:", e));
         }
