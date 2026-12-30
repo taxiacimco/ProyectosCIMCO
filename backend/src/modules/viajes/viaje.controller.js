@@ -1,12 +1,12 @@
-// Versión Arquitectura: V20.6 - Normalización segura de coordenadas GPS (fallback) y estadoViaje en aceptarViaje
+// Versión Arquitectura: V20.7 - Uso de .set(..., { merge: true }) en conductores Firestore para evitar error code: 5 (NOT_FOUND)
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\viajes\viaje.controller.js
  * Misión: Procesar flujos operativos, coordinación logística de viajes, control transaccional de estados,
  *         sincronización con Firestore y delegación contable a la capa de servicio centralizada.
- * Ajustes V20.6:
- *  - En `aceptarViaje` (fallback Firestore -> MongoDB), se normalizan `origen` y `destino` con
- *    coordenadas seguras por defecto (`9.5661, -73.3332` / origen) para evitar ValidationError si faltan en Firestore.
- *  - Se garantiza `pasajeroRef` no nulo (`'anonimo_firestore'`) y `estadoViaje: 'asignado'` alineado con `Viaje.js` V2.9.
+ * Ajustes V20.7:
+ *  - Se reemplaza `.update(...)` por `.set(..., { merge: true })` en todas las actualizaciones de
+ *    la colección de conductores en Firestore (`conductores_activos` / `FIRESTORE_PATHS.conductores`),
+ *    eliminando el error `code: 5: No document to update` cuando el documento aún no existe.
  */
 
 import crypto from 'crypto';
@@ -187,12 +187,12 @@ export const crearYDespacharViajeAtomico = async (req, res, next) => {
 
         if (dbFirestore) {
             const coleccionConductores = FIRESTORE_PATHS?.conductores || 'conductores';
-            dbFirestore.collection(coleccionConductores).doc(String(conductorId)).update({
+            dbFirestore.collection(coleccionConductores).doc(String(conductorId)).set({
                 estado: 'busy',
                 estadoOperativo: 'OCUPADO',
                 viajeActualId: String(idViajeFinal),
                 updatedAt: FieldValue.serverTimestamp()
-            }).catch(e => console.error("🚨 Error diferido en actualización de Conductor Firestore:", e));
+            }, { merge: true }).catch(e => console.error("🚨 Error diferido en actualización de Conductor Firestore:", e));
         }
 
         return res.status(201).json({
@@ -485,12 +485,12 @@ export const aceptarViaje = async (req, res, next) => {
 
         if (dbFirestore) {
             const coleccionConductores = FIRESTORE_PATHS?.conductores || 'conductores';
-            dbFirestore.collection(coleccionConductores).doc(conductorIdStr).update({
+            dbFirestore.collection(coleccionConductores).doc(conductorIdStr).set({
                 estado: 'busy',
                 estadoOperativo: 'OCUPADO',
                 viajeActualId: viajeIdStr,
                 updatedAt: FieldValue.serverTimestamp()
-            }).catch(e => console.error("🚨 Error diferido Firestore al actualizar conductor asignado:", e));
+            }, { merge: true }).catch(e => console.error("🚨 Error diferido Firestore al actualizar conductor asignado:", e));
         }
 
         return res.status(200).json({
@@ -886,14 +886,14 @@ export const completarViaje = async (req, res, next) => {
 
             if (dbFirestore) {
                 const coleccionConductores = FIRESTORE_PATHS?.conductores || 'conductores';
-                dbFirestore.collection(coleccionConductores).doc(String(conductorId)).update({
+                dbFirestore.collection(coleccionConductores).doc(String(conductorId)).set({
                     saldo: FieldValue.increment(-comisionConductor),
                     balance: FieldValue.increment(-comisionConductor),
                     estado: 'active',
                     estadoOperativo: 'DISPONIBLE',
                     viajeActualId: null,
                     updatedAt: FieldValue.serverTimestamp()
-                }).catch(e => console.error("🚨 Error diferido Firestore (Conductor):", e));
+                }, { merge: true }).catch(e => console.error("🚨 Error diferido Firestore (Conductor):", e));
             }
 
             return res.status(200).json({
@@ -978,12 +978,12 @@ export const cancelarViaje = async (req, res, next) => {
 
             if (dbFirestore) {
                 const coleccionConductores = FIRESTORE_PATHS?.conductores || 'conductores';
-                dbFirestore.collection(coleccionConductores).doc(String(viaje.conductorId)).update({
+                dbFirestore.collection(coleccionConductores).doc(String(viaje.conductorId)).set({
                     estado: 'active',
                     estadoOperativo: 'DISPONIBLE',
                     viajeActualId: null,
                     updatedAt: FieldValue.serverTimestamp()
-                }).catch(e => console.error("🚨 Error liberando conductor en Firestore:", e));
+                }, { merge: true }).catch(e => console.error("🚨 Error liberando conductor en Firestore:", e));
             }
         }
 
@@ -1244,12 +1244,12 @@ export const despacharViajeAtomico = async (req, res, next) => {
 
         if (dbFirestore) {
             const coleccionConductores = FIRESTORE_PATHS?.conductores || 'conductores';
-            dbFirestore.collection(coleccionConductores).doc(String(conductorId)).update({
+            dbFirestore.collection(coleccionConductores).doc(String(conductorId)).set({
                 estado: 'busy',
                 estadoOperativo: 'OCUPADO',
                 viajeActualId: String(viajeId),
                 updatedAt: FieldValue.serverTimestamp()
-            }).catch(firebaseError => {
+            }, { merge: true }).catch(firebaseError => {
                 console.error("🚨 Error diferido de actualización de Conductor en Firebase Firestore:", firebaseError.message);
             });
         }
