@@ -1,9 +1,12 @@
-// Versión Arquitectura: V2.8 - Trazabilidad Financiera Opcional (comisionCobrada, tipoComision)
+// Versión Arquitectura: V2.9 - Soporte viajeId/metodoPago/despachadorId, enum ampliado y GPS opcional en destino
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\models\Viaje.js
  * Misión: Esquema de transacciones de despacho logístico con referencias cruzadas indexadas por Subpath Imports.
- * Ajuste V2.8: Incorporación de campos opcionales comisionCobrada y tipoComision para auditoría exacta
- * de ganancias de TAXIA (10% o $500 COP) desde cada viaje finalizado, preservando la desduplicación de índices V2.7.
+ * Ajuste V2.9:
+ *  - Incorporación de campos viajeId (unique, sparse), despachadorId y metodoPago.
+ *  - Coordenadas origen/destino opcionales para evitar ValidationError en sincronización Firestore -> MongoDB.
+ *  - Ampliación de enum en estado y estadoViaje ('buscando', 'ofertado', 'pendiente', 'asignado', 'en_curso', 'en_ruta').
+ *  - Actualización del hook pre('save') para reconocer y sincronizar los nuevos estados sin sobrescribirlos.
  */
 
 import mongoose from 'mongoose';
@@ -23,15 +26,31 @@ const ViajeSchema = new mongoose.Schema({
         ref: 'Conductor', // Apunta a la tabla operativa de conductores
         default: null
     },
+    viajeId: {
+        type: String,
+        unique: true,
+        sparse: true,
+        trim: true
+    },
+    despachadorId: {
+        type: mongoose.Schema.Types.Mixed,
+        default: null
+    },
+    metodoPago: {
+        type: String,
+        default: 'EFECTIVO',
+        uppercase: true,
+        trim: true
+    },
     // 📍 GPS interno y direcciones textuales normalizadas (CIMCO-NEXUS Coexistencia Total)
     origen: {
-        lat: { type: Number, required: true },
-        lng: { type: Number, required: true },
+        lat: { type: Number, required: false, default: 9.5661 },
+        lng: { type: Number, required: false, default: -73.3332 },
         direccion: { type: String, default: '' }
     },
     destino: {
-        lat: { type: Number, required: true },
-        lng: { type: Number, required: true },
+        lat: { type: Number, required: false, default: null },
+        lng: { type: Number, required: false, default: null },
         direccion: { type: String, default: '' }
     },
     origenTexto: {
@@ -66,13 +85,13 @@ const ViajeSchema = new mongoose.Schema({
     // 🚦 ESTADO DEL DESPACHO DE ALTO TRÁFICO
     estado: {
         type: String,
-        enum: ['solicitado', 'aceptado', 'en_camino', 'finalizado', 'cancelado'],
+        enum: ['solicitado', 'buscando', 'ofertado', 'pendiente', 'aceptado', 'asignado', 'en_camino', 'en_curso', 'en_ruta', 'finalizado', 'cancelado'],
         default: 'solicitado',
         lowercase: true
     },
     estadoViaje: {
         type: String,
-        enum: ['solicitado', 'aceptado', 'en_camino', 'finalizado', 'cancelado', 'creado', 'iniciado', 'completado', 'terminado'],
+        enum: ['solicitado', 'buscando', 'ofertado', 'pendiente', 'aceptado', 'asignado', 'en_camino', 'en_curso', 'en_ruta', 'finalizado', 'cancelado', 'creado', 'iniciado', 'completado', 'terminado'],
         default: 'solicitado',
         lowercase: true
     },
@@ -130,13 +149,12 @@ ViajeSchema.pre('save', function (next) {
         // Mapeo adaptativo y preventivo de estados operativos
         if (viaje.isModified('estado') && viaje.estado) {
             let estadoNormalizado = String(viaje.estado).toLowerCase();
-            if (estadoNormalizado === 'finalizado') estadoNormalizado = 'finalizado';
             viaje.estadoViaje = estadoNormalizado;
         } else if (viaje.isModified('estadoViaje') && viaje.estadoViaje) {
             let estadoViajeNormalizado = String(viaje.estadoViaje).toLowerCase();
             if (estadoViajeNormalizado === 'completado' || estadoViajeNormalizado === 'terminado') {
                 viaje.estado = 'finalizado';
-            } else if (['solicitado', 'aceptado', 'en_camino', 'cancelado'].includes(estadoViajeNormalizado)) {
+            } else if (['solicitado', 'buscando', 'ofertado', 'pendiente', 'aceptado', 'asignado', 'en_camino', 'en_curso', 'en_ruta', 'cancelado'].includes(estadoViajeNormalizado)) {
                 viaje.estado = estadoViajeNormalizado;
             }
         }

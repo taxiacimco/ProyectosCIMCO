@@ -1,13 +1,12 @@
-// Versión Arquitectura: V20.5 - Soporte estado BUSCANDO y sincronización Firestore→MongoDB en aceptarViaje (sin falsos 409)
+// Versión Arquitectura: V20.6 - Normalización segura de coordenadas GPS (fallback) y estadoViaje en aceptarViaje
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\viajes\viaje.controller.js
  * Misión: Procesar flujos operativos, coordinación logística de viajes, control transaccional de estados,
  *         sincronización con Firestore y delegación contable a la capa de servicio centralizada.
- * Ajustes V20.5:
- *  - En `aceptarViaje`, se agrega el estado `BUSCANDO`/`buscando` al filtro atómico de MongoDB.
- *  - Si el viaje no existe aún en MongoDB (ej. creado desde el cliente en Firestore), se verifica
- *    directamente en `dbFirestore.collection('viajes').doc(viajeIdStr)` y, si está libre, se crea/sincroniza
- *    en MongoDB dentro de la misma transacción ACID antes de responder 200 OK.
+ * Ajustes V20.6:
+ *  - En `aceptarViaje` (fallback Firestore -> MongoDB), se normalizan `origen` y `destino` con
+ *    coordenadas seguras por defecto (`9.5661, -73.3332` / origen) para evitar ValidationError si faltan en Firestore.
+ *  - Se garantiza `pasajeroRef` no nulo (`'anonimo_firestore'`) y `estadoViaje: 'asignado'` alineado con `Viaje.js` V2.9.
  */
 
 import crypto from 'crypto';
@@ -411,11 +410,38 @@ export const aceptarViaje = async (req, res, next) => {
                     (!conductorExistenteFs || conductorExistenteFs === conductorIdStr || conductorExistenteFs === String(conductor._id));
 
                 if (disponibleEnFirestore) {
-                    const pasajeroRef = fsData.pasajeroId || fsData.clienteId || null;
-                    const origenCoords = fsData.origenGps || fsData.coordenadasInicio || (typeof fsData.origen === 'object' ? fsData.origen : null);
-                    const destinoCoords = fsData.destinoGps || fsData.coordenadasDestino || (typeof fsData.destino === 'object' ? fsData.destino : null);
+                    const pasajeroRef = fsData.pasajeroId || fsData.clienteId || 'anonimo_firestore';
+                    const DEFAULT_LAT = 9.5661;
+                    const DEFAULT_LNG = -73.3332;
+
+                    const normalizarCoords = (raw, fallback) => {
+                        if (raw && !isNaN(parseFloat(raw.lat)) && !isNaN(parseFloat(raw.lng))) {
+                            return {
+                                lat: parseFloat(raw.lat),
+                                lng: parseFloat(raw.lng),
+                                direccion: raw.direccion || ''
+                            };
+                        }
+                        return fallback;
+                    };
+
+                    const rawOrigen = fsData.origenGps || fsData.coordenadasInicio || (typeof fsData.origen === 'object' ? fsData.origen : null);
+                    const rawDestino = fsData.destinoGps || fsData.coordenadasDestino || (typeof fsData.destino === 'object' ? fsData.destino : null);
+
                     const origenTexto = fsData.origenManual || (typeof fsData.origen === 'string' ? fsData.origen : '') || fsData.origenTexto || 'Origen';
                     const destinoTexto = fsData.destinoTexto || (typeof fsData.destino === 'string' ? fsData.destino : '') || 'Destino';
+
+                    const origenCoords = normalizarCoords(rawOrigen, {
+                        lat: DEFAULT_LAT,
+                        lng: DEFAULT_LNG,
+                        direccion: origenTexto
+                    });
+                    const destinoCoords = normalizarCoords(rawDestino, {
+                        lat: origenCoords.lat,
+                        lng: origenCoords.lng,
+                        direccion: destinoTexto
+                    });
+
                     const tarifaValor = Number(fsData.tarifa ?? fsData.valorEstimado ?? fsData.tarifaPropuesta ?? fsData.valor ?? 0);
 
                     const [viajeSincronizado] = await Viaje.create([{
@@ -431,7 +457,7 @@ export const aceptarViaje = async (req, res, next) => {
                         metodoPago: fsData.metodoPago || fsData.pasarelaPago || 'EFECTIVO',
                         tipoServicio: String(fsData.tipoServicio || fsData.modalidad || 'mototaxi').toLowerCase(),
                         estado: 'aceptado',
-                        estadoViaje: 'ASIGNADO'
+                        estadoViaje: 'asignado'
                     }], { session });
 
                     viajeAsignado = viajeSincronizado;
