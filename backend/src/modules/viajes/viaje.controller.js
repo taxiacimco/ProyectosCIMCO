@@ -1,12 +1,14 @@
-// Versión Arquitectura: V20.7 - Uso de .set(..., { merge: true }) en conductores Firestore para evitar error code: 5 (NOT_FOUND)
+// Versión Arquitectura: V20.8 - Blindaje anti-OCUPADO fantasma en aceptarViaje y resolución híbrida viajeId en completarViaje
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\viajes\viaje.controller.js
  * Misión: Procesar flujos operativos, coordinación logística de viajes, control transaccional de estados,
  *         sincronización con Firestore y delegación contable a la capa de servicio centralizada.
- * Ajustes V20.7:
- *  - Se reemplaza `.update(...)` por `.set(..., { merge: true })` en todas las actualizaciones de
- *    la colección de conductores en Firestore (`conductores_activos` / `FIRESTORE_PATHS.conductores`),
- *    eliminando el error `code: 5: No document to update` cuando el documento aún no existe.
+ * Ajustes V20.8:
+ *  - `aceptarViaje`: antes de responder 409 `DRIVER_BUSY_OR_OFFLINE`, verifica si `viajeActualId`
+ *    corresponde a un viaje realmente activo en MongoDB; si es un estado fantasma (o null/undefined/'disponible'),
+ *    permite la toma del nuevo viaje y actualiza limpiamente a `OCUPADO`.
+ *  - `completarViaje`: resolución híbrida de `viajeId` (`_id` ObjectId o `viajeId` string de Firestore)
+ *    para evitar `CastError` y garantizar la liberación del conductor a `DISPONIBLE`.
  */
 
 import crypto from 'crypto';
@@ -341,6 +343,7 @@ export const aceptarViaje = async (req, res, next) => {
 
     const ESTADOS_DISPONIBLES_MONGODB = ['SOLICITADO', 'solicitado', 'OFERTADO', 'ofertado', 'BUSCANDO', 'buscando', 'PENDIENTE', 'pendiente'];
     const ESTADOS_DISPONIBLES_FIRESTORE = ['BUSCANDO', 'SOLICITADO', 'OFERTADO', 'PENDIENTE'];
+    const ESTADOS_ACTIVOS_VIAJE = ['aceptado', 'asignado', 'en_curso', 'ASIGNADO', 'EN_RUTA'];
 
     const session = await mongoose.startSession();
     session.startTransaction();
@@ -363,20 +366,51 @@ export const aceptarViaje = async (req, res, next) => {
             });
         }
 
-        const conductor = await Conductor.findOneAndUpdate(
+        let conductor = await Conductor.findOneAndUpdate(
             { _id: conductorPrevio._id, estadoOperativo: 'DISPONIBLE' }, 
             { $set: { estado: 'busy', estadoOperativo: 'OCUPADO', viajeActualId: viajeIdStr } },
             { new: true, session }
         );
 
+        // 🛡️ BLINDAJE ANTI-OCUPADO FANTASMA: verificar si realmente tiene un viaje activo en MongoDB
         if (!conductor) {
-            await session.abortTransaction();
-            session.endSession();
-            return res.status(409).json({
-                success: false,
-                code: 'DRIVER_BUSY_OR_OFFLINE',
-                message: 'Operación declinada. El conductor ya se encuentra en estado OCUPADO o cambió su perfil operativo.'
-            });
+            const estadoOpNormalizado = String(conductorPrevio.estadoOperativo || '').trim().toUpperCase();
+            let tieneViajeActivoReal = false;
+
+            if (conductorPrevio.viajeActualId) {
+                const viajePrevioIdStr = String(conductorPrevio.viajeActualId).trim();
+                const filtroViajePrevio = mongoose.Types.ObjectId.isValid(viajePrevioIdStr)
+                    ? { $or: [{ _id: new mongoose.Types.ObjectId(viajePrevioIdStr) }, { viajeId: viajePrevioIdStr }] }
+                    : { viajeId: viajePrevioIdStr };
+
+                const viajeActivoReal = await Viaje.findOne({
+                    ...filtroViajePrevio,
+                    $or: [
+                        { estado: { $in: ESTADOS_ACTIVOS_VIAJE } },
+                        { estadoViaje: { $in: ESTADOS_ACTIVOS_VIAJE } }
+                    ]
+                }).session(session);
+
+                tieneViajeActivoReal = Boolean(viajeActivoReal);
+            }
+
+            if (tieneViajeActivoReal) {
+                await session.abortTransaction();
+                session.endSession();
+                return res.status(409).json({
+                    success: false,
+                    code: 'DRIVER_BUSY_OR_OFFLINE',
+                    message: 'Operación declinada. El conductor ya se encuentra en estado OCUPADO o cambió su perfil operativo.'
+                });
+            }
+
+            // Sin viaje activo real (o estadoOperativo venía undefined/null/'disponible'): liberar y asignar limpiamente
+            console.warn(`⚠️ [CIMCO-DRIVER-RECOVER] Conductor ${conductorPrevio._id} estaba en [${estadoOpNormalizado || 'NULL'}] sin viaje activo real. Reasignando a OCUPADO con viaje ${viajeIdStr}.`);
+            conductor = await Conductor.findByIdAndUpdate(
+                conductorPrevio._id,
+                { $set: { estado: 'busy', estadoOperativo: 'OCUPADO', viajeActualId: viajeIdStr } },
+                { new: true, session }
+            );
         }
 
         // 🔒 ATOMIC LOCK: Bloqueo transaccional soportando ObjectId (MongoDB) y viajeId string (Firestore)
@@ -679,13 +713,18 @@ export const completarViaje = async (req, res, next) => {
         return res.status(400).json({ success: false, message: 'ID del viaje requerido para cierre contable.' });
     }
 
+    const viajeIdStr = String(viajeId).trim();
+    const filtroViaje = mongoose.Types.ObjectId.isValid(viajeIdStr)
+        ? { $or: [{ _id: new mongoose.Types.ObjectId(viajeIdStr) }, { viajeId: viajeIdStr }] }
+        : { viajeId: viajeIdStr };
+
     while (intento < MAX_REINTENTOS) {
         intento++;
         const session = await mongoose.startSession();
         session.startTransaction();
 
         try {
-            const viaje = await Viaje.findById(viajeId).session(session);
+            const viaje = await Viaje.findOne(filtroViaje).session(session);
             if (!viaje) {
                 throw new Error('Servicio no encontrado en el historial.');
             }
@@ -872,11 +911,11 @@ export const completarViaje = async (req, res, next) => {
 
             const latenciaTotal = Date.now() - tiempoInicio;
             if (intento > 1) {
-                console.log(`📈 [CIMCO-PRODUCCION-AUDIT] Viaje ${viajeId} liquidado tras mitigar colisiones. Intentos: ${intento}. Latencia: ${latenciaTotal}ms.`);
+                console.log(`📈 [CIMCO-PRODUCCION-AUDIT] Viaje ${viajeIdStr} liquidado tras mitigar colisiones. Intentos: ${intento}. Latencia: ${latenciaTotal}ms.`);
             }
 
             // 🔄 SINCRONIZACIÓN ATÓMICA DE ESTADO EN FIRESTORE
-            await actualizarEstadoFirestore(String(viajeId), 'FINALIZADO', {
+            await actualizarEstadoFirestore(viajeIdStr, 'FINALIZADO', {
                 comisionDebitada: comisionConductor,
                 comisionDespachador: comisionDespachador,
                 comisionCobrada: comisionConductor || comisionDespachador,
