@@ -1,4 +1,4 @@
-// Versión Arquitectura: V12.3 - Sincronización Financiera Resiliente (Sin Logout Agresivo por Falso 401 en Verificación Auxiliar)
+// Versión Arquitectura: V12.4 - Eliminación de Logout Agresivo en Perfil y Fallback de Saldo en vivo desde conductores/{uid}
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '@/hooks/useAuth';
 import { db, FIRESTORE_PATHS } from '@/config/firebase';
@@ -53,6 +53,7 @@ const WalletMototaxi = () => {
     useEffect(() => {
         let unsubWallet = null;
         let unsubUser = null;
+        let unsubConductor = null;
 
         if (!user?.uid) {
             setCargando(false);
@@ -60,8 +61,9 @@ const WalletMototaxi = () => {
         }
 
         const conductorUid = user.uid;
+        let walletExiste = false;
 
-        // 1. Sincronización y Validación previa del documento del usuario en Firestore/MongoDB
+        // 1. Sincronización y Validación previa del documento del usuario (NO destructivo si no existe en `usuarios`)
         const pathUsuarios = FIRESTORE_PATHS?.usuarios || FIRESTORE_PATHS?.conductores || 'usuarios';
         const userDocRef = doc(db, pathUsuarios, conductorUid);
 
@@ -70,10 +72,9 @@ const WalletMototaxi = () => {
             (userSnap) => {
                 if (!userSnap.exists()) {
                     if (logger && typeof logger.warn === 'function') {
-                        logger.warn("🚨 [CIMCO-FINANCE-DEFENSE] Usuario no registrado en la colección de la base de datos.");
+                        logger.warn("ℹ️ [CIMCO-FINANCE-SYNC] Documento no hallado en colección de usuarios. Se mantiene sesión activa.");
                     }
-                    setErrorUsuario("Usuario no encontrado en la base de datos.");
-                    handlePurgaSesion("⚠️ Su usuario no existe o ha sido eliminado del sistema. Limpiando sesión...");
+                    setErrorUsuario("Sincronizando perfil operativo desde la red de conductores...");
                     return;
                 }
                 setErrorUsuario(null);
@@ -110,7 +111,7 @@ const WalletMototaxi = () => {
 
         verificarUsuarioApi();
 
-        // 3. Sincronización del estado financiero (Wallet)
+        // 3. Sincronización del estado financiero (Wallet principal)
         const pathWallets = FIRESTORE_PATHS?.wallets || 'wallets';
         const walletDocRef = doc(db, pathWallets, conductorUid);
 
@@ -118,13 +119,12 @@ const WalletMototaxi = () => {
             walletDocRef,
             (docRef) => {
                 if (docRef?.exists()) {
+                    walletExiste = true;
                     const data = docRef.data();
                     const saldoCalculado = data?.balance ?? data?.saldo ?? 0;
-                    setBalance(Number(saldoCalculado) || 0);
+                    setBalance(Math.max(0, Math.round(Number(saldoCalculado) || 0)));
                 } else {
-                    // Fallback a propiedades de saldo en objeto de usuario si el documento wallet no está instanciado
-                    const saldoFallback = user?.saldoWallet ?? user?.billetera?.saldo ?? user?.saldo ?? 0;
-                    setBalance(Number(saldoFallback) || 0);
+                    walletExiste = false;
                 }
                 setCargando(false);
             },
@@ -139,9 +139,45 @@ const WalletMototaxi = () => {
             }
         );
 
+        // 4. Respaldo en vivo desde `conductores/{uid}` cuando `wallets/{uid}` no existe
+        const pathConductores = FIRESTORE_PATHS?.conductores || 'conductores';
+        const conductorDocRef = doc(db, pathConductores, conductorUid);
+
+        unsubConductor = onSnapshot(
+            conductorDocRef,
+            (docSnap) => {
+                if (walletExiste) return;
+
+                if (docSnap?.exists()) {
+                    const data = docSnap.data();
+                    const saldoConductor =
+                        data?.saldo ??
+                        data?.balance ??
+                        data?.billetera?.saldo ??
+                        user?.saldoWallet ??
+                        user?.billetera?.saldo ??
+                        user?.saldo ??
+                        0;
+                    setBalance(Math.max(0, Math.round(Number(saldoConductor) || 0)));
+                    setErrorUsuario(null);
+                } else {
+                    const saldoFallback = user?.saldoWallet ?? user?.billetera?.saldo ?? user?.saldo ?? 0;
+                    setBalance(Math.max(0, Math.round(Number(saldoFallback) || 0)));
+                }
+                setCargando(false);
+            },
+            (error) => {
+                if (logger && typeof logger.warn === 'function') {
+                    logger.warn("⚠️ [CIMCO-CONDUCTOR-WALLET-FALLBACK] Error leyendo saldo de respaldo en conductores:", error?.message || error);
+                }
+                setCargando(false);
+            }
+        );
+
         return () => {
             if (unsubWallet) unsubWallet();
             if (unsubUser) unsubUser();
+            if (unsubConductor) unsubConductor();
         };
     }, [user?.uid, user?.saldoWallet, user?.billetera?.saldo, user?.saldo, handlePurgaSesion]);
 

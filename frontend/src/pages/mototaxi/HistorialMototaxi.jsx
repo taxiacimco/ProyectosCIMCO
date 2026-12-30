@@ -1,10 +1,13 @@
-// Versión Arquitectura: V13.1 - Filtrado por Tipo de Servicio en Fallback NoSQL y Resiliencia Híbrida CIMCO-UI
+// Versión Arquitectura: V13.2 - Soporte res.data.data REST, Filtro Multi-Estado NoSQL y Fallback origenTexto/destinoTexto
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\mototaxi\HistorialMototaxi.jsx
  * Misión: Renderizar la bitácora de rutas completadas en la red de mototaxi consumiendo la API REST de Express/MongoDB
  *        con fallback resiliente a Firestore y ordenamiento en memoria para mitigar ausencias de índices compuestos.
  * Estilo: CIMCO-UI V9.3 Dark Mode Premium Glassmorphism (Acento Cían/Esmeralda).
- * Ajuste V13.1: Incorporación del filtro `tipoServicio == 'mototaxi'` en la consulta de respaldo de Firestore.
+ * Ajustes V13.2:
+ *  - Soporte para `res.data.data` en la respuesta REST de `obtenerHistorialViajes`.
+ *  - Filtro `in` en fallback Firestore (`['COMPLETADO', 'FINALIZADO', 'finalizado', 'completado']`).
+ *  - Soporte para `viaje.origenTexto` y `viaje.destinoTexto` en `formatDireccion` cuando el objeto carece de `direccion`.
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -22,10 +25,16 @@ const HistorialMototaxi = () => {
     const [retryCount, setRetryCount] = useState(0);
 
     // 🛡️ Blindaje Profesional: Normalización de visualización operativa (Anti-Undefined)
-    const formatDireccion = (data) => {
-        if (!data) return "Ubicación no especificada";
+    const formatDireccion = (data, textoFallback = null) => {
+        if (!data) return textoFallback || "Ubicación no especificada";
         if (typeof data === 'string') return data;
-        return data.direccion || data.address || data.nombre || (data.lat && data.lng ? `${Number(data.lat).toFixed(4)}, ${Number(data.lng).toFixed(4)}` : "S/D");
+        return (
+            data.direccion ||
+            data.address ||
+            data.nombre ||
+            textoFallback ||
+            (data.lat && data.lng ? `${Number(data.lat).toFixed(4)}, ${Number(data.lng).toFixed(4)}` : "S/D")
+        );
     };
 
     const formatFecha = (fecha) => {
@@ -54,13 +63,9 @@ const HistorialMototaxi = () => {
             const endpoint = `${cleanEndpoint}?conductorId=${conductorId}&tipoServicio=mototaxi`;
 
             const res = await api.get(endpoint);
-            const viajesRest = res?.data?.viajes || (Array.isArray(res?.data) ? res.data : null);
+            const viajesRest = res?.data?.viajes || res?.data?.data || (Array.isArray(res?.data) ? res.data : null);
 
-            if (res?.data?.success && Array.isArray(res?.data?.viajes)) {
-                setHistorial(res.data.viajes);
-                setLoading(false);
-                return;
-            } else if (Array.isArray(viajesRest)) {
+            if (Array.isArray(viajesRest)) {
                 setHistorial(viajesRest);
                 setLoading(false);
                 return;
@@ -75,7 +80,7 @@ const HistorialMototaxi = () => {
             const q = query(
                 collection(db, pathColeccion),
                 where('conductorId', '==', conductorId),
-                where('estado', '==', 'COMPLETADO'),
+                where('estado', 'in', ['COMPLETADO', 'FINALIZADO', 'finalizado', 'completado']),
                 where('tipoServicio', '==', 'mototaxi')
             );
 
@@ -189,7 +194,7 @@ const HistorialMototaxi = () => {
                                             <MapPin size={14} className="text-zinc-500 shrink-0 mt-0.5" />
                                             <span className="text-[11px] leading-tight">
                                                 <strong className="text-zinc-500 uppercase text-[9px] block font-black tracking-wider mb-0.5">Origen / Base:</strong> 
-                                                {formatDireccion(viaje.origen)}
+                                                {formatDireccion(viaje.origen, viaje.origenTexto)}
                                             </span>
                                         </div>
                                         <div className="border-t border-dashed border-white/5 my-1"></div>
@@ -197,7 +202,7 @@ const HistorialMototaxi = () => {
                                             <MapPin size={14} className="text-cyan-400 shrink-0 mt-0.5" />
                                             <span className="text-[11px] leading-tight">
                                                 <strong className="text-cyan-400 uppercase text-[9px] block font-black tracking-wider mb-0.5">Destino Final:</strong> 
-                                                {formatDireccion(viaje.destino)}
+                                                {formatDireccion(viaje.destino, viaje.destinoTexto)}
                                             </span>
                                         </div>
                                     </div>

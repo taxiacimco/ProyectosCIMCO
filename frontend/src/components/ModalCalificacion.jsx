@@ -1,9 +1,13 @@
-// Versión Arquitectura: V13.0 - Migración de Concurrencia Estricta mediante runTransaction NoSQL
+// Versión Arquitectura: V13.1 - Retrocompatibilidad de Props (idViaje/viajeId, onFinalizarCalificacion/onClose) y Resolución Segura de Rol
 /**
- * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\components\ModalCalificacion.jsx
- * Misión: Desplegar modal de calificación y persistir mediante transacción ACID aislada (runTransaction) 
+ * Ubicación: C:\Users\USUARIO\ProyectosCIMCO\frontend\src\components\ModalCalificacion.jsx
+ * Misión: Desplegar modal de calificación y persistir mediante transacción ACID aislada (runTransaction)
  * el estado del viaje y el registro desacoplado en /calificaciones, previniendo condiciones de carrera.
  * UI Standard: CIMCO-UI V9.3 Pure Glassmorphism (backdrop-blur-xl, bg-[#121214]/80, border-white/5).
+ * Ajustes V13.1:
+ *  - Soporte de alias retrocompatibles: `viajeId` (alias de `idViaje`) y `onClose` (alias de `onFinalizarCalificacion`).
+ *  - Resolución segura de `rolUsuario` (si se omite y llega `rolEvaluado="pasajero"`, se asigna `conductor`).
+ *  - Guarda defensiva al invocar el callback de cierre/finalización.
  */
 
 import React, { useState, useEffect } from 'react';
@@ -12,16 +16,34 @@ import { db as globalDb, FIRESTORE_PATHS } from '@/config/firebase';
 import { useAuth } from '@/hooks/useAuth';
 import { doc, collection, serverTimestamp, runTransaction } from 'firebase/firestore';
 
-const ModalCalificacion = ({ 
-    isOpen, 
-    idViaje, 
-    rolUsuario, 
-    onFinalizarCalificacion, 
-    db: propDb, 
-    pathViajes 
+const ModalCalificacion = ({
+    isOpen,
+    idViaje,
+    viajeId,
+    rolUsuario,
+    rolEvaluado,
+    onFinalizarCalificacion,
+    onClose,
+    db: propDb,
+    pathViajes
 }) => {
     const db = propDb || globalDb;
     const { user } = useAuth();
+
+    // Resolución retrocompatible de props críticas
+    const viajeIdResuelto = String(idViaje || viajeId || '').trim();
+    const rolEvaluador = rolUsuario
+        ? String(rolUsuario).toLowerCase()
+        : (String(rolEvaluado || '').toLowerCase() === 'pasajero' ? 'conductor' : 'pasajero');
+    const esEvaluadorPasajero = rolEvaluador === 'pasajero';
+
+    const handleCerrar = () => {
+        if (typeof onFinalizarCalificacion === 'function') {
+            onFinalizarCalificacion();
+        } else if (typeof onClose === 'function') {
+            onClose();
+        }
+    };
 
     // Estados locales reactivos
     const [rating, setRating] = useState(0);
@@ -31,7 +53,7 @@ const ModalCalificacion = ({
     const [enviando, setEnviando] = useState(false);
     const [errorOperativo, setErrorOperativo] = useState('');
 
-    const ETIQUETAS_DISPONIBLES = rolUsuario === 'pasajero' 
+    const ETIQUETAS_DISPONIBLES = esEvaluadorPasajero
         ? ["Amable", "Rápido", "Seguro", "Excelente Manejo", "Moto Limpia"]
         : ["Buen Pasajero", "Puntual", "Respetuoso", "Pago Exacto"];
 
@@ -57,7 +79,7 @@ const ModalCalificacion = ({
     };
 
     const enviarCalificacion = async () => {
-        if (!idViaje) {
+        if (!viajeIdResuelto) {
             setErrorOperativo("ID del viaje no identificado por el Core.");
             return;
         }
@@ -73,7 +95,7 @@ const ModalCalificacion = ({
             const rutaViajeColeccion = pathViajes || FIRESTORE_PATHS?.viajes || 'viajes';
             const rutaCalificacionesColeccion = FIRESTORE_PATHS?.calificaciones || 'calificaciones';
 
-            const viajeRef = doc(db, rutaViajeColeccion, idViaje);
+            const viajeRef = doc(db, rutaViajeColeccion, viajeIdResuelto);
             const nuevaCalificacionRef = doc(collection(db, rutaCalificacionesColeccion));
 
             // 🚀 MIGRACIÓN A RUNTRANSACTION: Consistencia estricta ante accesos/escrituras concurrentes
@@ -88,29 +110,29 @@ const ModalCalificacion = ({
                 const viajeData = viajeSnap.data() || {};
 
                 // Blindaje contra calificaciones duplicadas por el mismo rol
-                if (rolUsuario === 'pasajero' && viajeData.calificacionAlConductor) {
+                if (esEvaluadorPasajero && viajeData.calificacionAlConductor) {
                     throw new Error("Ya has registrado la calificación para este conductor.");
                 }
-                if (rolUsuario !== 'pasajero' && viajeData.calificacionAlPasajero) {
+                if (!esEvaluadorPasajero && viajeData.calificacionAlPasajero) {
                     throw new Error("Ya has registrado la calificación para este pasajero.");
                 }
 
                 // 🛡️ Extracción en tiempo real del receptor para evitar vulnerabilidades de spoofing
-                const receptorId = rolUsuario === 'pasajero'
+                const receptorId = esEvaluadorPasajero
                     ? (viajeData.conductorId || viajeData.idConductor || "DESCONOCIDO")
                     : (viajeData.pasajeroId || viajeData.usuarioId || "DESCONOCIDO");
 
                 // 2. Fase de Escritura en la Transacción
-                const campoUpdate = rolUsuario === 'pasajero' 
-                    ? { calificacionAlConductor: rating } 
+                const campoUpdate = esEvaluadorPasajero
+                    ? { calificacionAlConductor: rating }
                     : { calificacionAlPasajero: rating };
-                
+
                 transaction.update(viajeRef, campoUpdate);
 
                 const documentoCalificacion = {
-                    viajeId: idViaje,
+                    viajeId: viajeIdResuelto,
                     evaluadorId: user?.uid || "ANÓNIMO",
-                    evaluadorRol: rolUsuario || "pasajero",
+                    evaluadorRol: rolEvaluador,
                     receptorId: receptorId,
                     puntuacion: rating,
                     comentarios: (comentarios || '').trim().substring(0, 150), // 🛡️ Truncado preventivo estricto
@@ -121,13 +143,13 @@ const ModalCalificacion = ({
                 transaction.set(nuevaCalificacionRef, documentoCalificacion);
             });
 
-            onFinalizarCalificacion();
+            handleCerrar();
         } catch (error) {
             console.error("❌ [CIMCO-RATING-ENGINE] Fallo crítico de mutación transaccional:", error);
             setErrorOperativo(
                 error.message.includes("purgado") || error.message.includes("Ya has registrado")
-                ? error.message 
-                : "Error de red: No se pudo consolidar la calificación en el Libro Mayor."
+                    ? error.message
+                    : "Error de red: No se pudo consolidar la calificación en el Libro Mayor."
             );
         } finally {
             setEnviando(false);
@@ -137,9 +159,9 @@ const ModalCalificacion = ({
     return (
         <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-in fade-in duration-200">
             <div className="w-full max-w-md backdrop-blur-xl bg-[#121214]/90 border border-white/10 rounded-3xl p-6 shadow-[0_0_50px_rgba(0,0,0,0.6)] font-mono text-zinc-100 flex flex-col gap-5 relative">
-                
-                <button 
-                    onClick={onFinalizarCalificacion}
+
+                <button
+                    onClick={handleCerrar}
                     className="absolute top-4 right-4 text-zinc-500 hover:text-zinc-200 transition-colors p-1 bg-transparent border-0 cursor-pointer"
                     disabled={enviando}
                 >
@@ -236,7 +258,7 @@ const ModalCalificacion = ({
                     disabled={enviando || rating === 0}
                     className="w-full bg-yellow-500 hover:bg-yellow-400 disabled:opacity-30 disabled:cursor-not-allowed text-black font-black uppercase text-[10px] tracking-widest py-3.5 rounded-xl transition-all flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(234,179,8,0.2)] border-0 cursor-pointer"
                 >
-                    <CheckCircle size={14} /> 
+                    <CheckCircle size={14} />
                     {enviando ? 'PROCESANDO TRANSACCIÓN...' : 'CONSOLIDAR EVALUACIÓN'}
                 </button>
             </div>

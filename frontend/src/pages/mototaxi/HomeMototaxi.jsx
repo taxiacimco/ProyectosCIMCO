@@ -1,9 +1,14 @@
-// Versión Arquitectura: V22.2 - Unificación de tarifa/direcciones (HomePasajero V21.56) + Blindaje Saldo Real ($0 fallback)
+// Versión Arquitectura: V22.3 - Blindaje de viajeId en cierre/calificación + Sincronización /viajes/completar + Props explícitas en ModalCalificacion
 /**
  * Ubicación: frontend/src/pages/mototaxi/HomeMototaxi.jsx
  * Misión: Dashboard táctico para conductores de Mototaxi con telemetría GPS en tiempo real,
  *          saldo sincronizado en vivo sin fallbacks ficticios, aceptación atómica idempotente,
  *          logout defensivo 401, resiliencia ante pérdida de red y estándar visual CIMCO-UI V9.3.
+ * Ajustes V22.3:
+ *  - Helper `resolverViajeId` (`viajeId || _id || id`) aplicado en `onSnapshot`, `transicionarEstadoViaje` y `aceptarViaje`.
+ *  - En `transicionarEstadoViaje('COMPLETADO')`, se invoca `/viajes/completar` en el backend Express/MongoDB
+ *    y se fija `datosParaCalificar` de forma inmediata para evitar pérdida de referencia.
+ *  - Invocación explícita de `ModalCalificacion` con `idViaje`, `rolUsuario="conductor"` y `onFinalizarCalificacion`.
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
@@ -48,6 +53,12 @@ const generarIdempotencyKey = () => {
     return crypto.randomUUID();
   }
   return `ik_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
+};
+
+// 🆔 Helper Defensivo de Identificador de Viaje (MongoDB + Firestore)
+const resolverViajeId = (v) => {
+  if (!v || typeof v !== 'object') return '';
+  return String(v.viajeId || v._id || v.id || '').trim();
 };
 
 // 💰 Helper Unificado de Tarifa (Compatible con HomePasajero V21.56 + contratos legacy)
@@ -463,8 +474,8 @@ export default function HomeMototaxi() {
         setOfertasDisponibles((prev) => prev.filter((v) => v.id !== viajeIdRemover && v._id !== viajeIdRemover && v.viajeId !== viajeIdRemover));
         setSolicitudViaje((prev) => {
           if (!prev) return null;
-          const currentId = prev.viajeId || prev.id || prev._id;
-          return currentId === viajeIdRemover ? null : prev;
+          const currentId = resolverViajeId(prev);
+          return currentId === String(viajeIdRemover) ? null : prev;
         });
       };
 
@@ -567,7 +578,7 @@ export default function HomeMototaxi() {
       return;
     }
 
-    const carreraIdTarget = carrera.id || carrera.viajeId || carrera._id;
+    const carreraIdTarget = resolverViajeId(carrera);
     await aceptarViaje(carreraIdTarget);
   };
 
@@ -687,10 +698,11 @@ export default function HomeMototaxi() {
         setSolicitudViaje(null);
       } else {
         const previo = servicioActivoRef.current;
-        if (previo && (previo.estado === 'EN_VIAJE' || previo.estado === 'FINALIZADO')) {
+        const viajeIdResuelto = resolverViajeId(previo);
+        if (previo && viajeIdResuelto && (previo.estado === 'EN_VIAJE' || previo.estado === 'FINALIZADO' || previo.estado === 'COMPLETADO')) {
           setDatosParaCalificar({
-            id: previo.id,
-            clienteNombre: previo.clienteNombre || 'Pasajero CIMCO'
+            id: viajeIdResuelto,
+            clienteNombre: previo.clienteNombre || previo.nombrePasajero || 'Pasajero CIMCO'
           });
           setMostrarModalCalificacion(true);
         }
@@ -707,7 +719,7 @@ export default function HomeMototaxi() {
   // 7. ACCIONES DE GESTIÓN DE DESPACHOS (IDEMPOTENTE Y ATÓMICO)
   // ==================================================================
   const aceptarViaje = async (viajeIdParam) => {
-    const viajeIdTarget = viajeIdParam || solicitudViaje?.viajeId || solicitudViaje?.id || solicitudViaje?._id || solicitudViaje?.idViaje;
+    const viajeIdTarget = viajeIdParam || resolverViajeId(solicitudViaje) || solicitudViaje?.idViaje;
     if (!viajeIdTarget && !solicitudViaje) return;
     if (acceptLockRef.current) return;
 
@@ -727,7 +739,7 @@ export default function HomeMototaxi() {
 
     acceptLockRef.current = true;
     setLoading(true);
-    const idCorrecto = viajeIdTarget;
+    const idCorrecto = String(viajeIdTarget).trim();
     const idConductorActual = user?.uid || user?.id || user?._id || conductorId || localStorage.getItem('conductorId');
     const idempotencyKey = generarIdempotencyKey();
 
@@ -749,7 +761,14 @@ export default function HomeMototaxi() {
         if (socket && (socket.connected || isConnected)) {
           socket.emit('aceptar_carrera', { carreraId: idCorrecto, conductorId: idConductorActual });
         }
-        setServicioActivo(respuesta.data.viaje || { id: idCorrecto, ...solicitudViaje, estado: 'ACEPTADO' });
+        const viajeBackend = respuesta.data.viaje || respuesta.data.data || {};
+        setServicioActivo({
+          ...solicitudViaje,
+          ...viajeBackend,
+          id: resolverViajeId(viajeBackend) || idCorrecto,
+          viajeId: idCorrecto,
+          estado: 'ACEPTADO'
+        });
         setSolicitudViaje(null);
         logger.info("✅ [ACID-DESPACHO] Viaje adjudicado y sincronizado con éxito.");
       }
@@ -833,14 +852,36 @@ export default function HomeMototaxi() {
   };
 
   const transicionarEstadoViaje = async (nuevoEstado) => {
-    if (!servicioActivo?.id) return;
+    const viajeIdResuelto = resolverViajeId(servicioActivo);
+    if (!viajeIdResuelto) return;
     if (!isNetworkOnline) {
       setErrorInterno("⚠️ Sin conexión a internet. Reconecta para actualizar el estado del viaje.");
       return;
     }
+
+    // 🛡️ Fijar datos de calificación inmediatamente al finalizar para no perder el ID
+    if (nuevoEstado === 'COMPLETADO') {
+      setDatosParaCalificar({
+        id: viajeIdResuelto,
+        clienteNombre: servicioActivo?.clienteNombre || servicioActivo?.nombrePasajero || 'Pasajero CIMCO'
+      });
+      setMostrarModalCalificacion(true);
+    }
+
     try {
       const pathViajes = FIRESTORE_PATHS?.viajes || 'viajes';
-      const viajeRef = doc(db, pathViajes, servicioActivo.id);
+      const viajeRef = doc(db, pathViajes, viajeIdResuelto);
+
+      // 🔄 Sincronización con el Core Express/MongoDB al completar el viaje
+      if (nuevoEstado === 'COMPLETADO') {
+        const currentToken = localStorage.getItem('token') || localStorage.getItem('cimco_token') || user?.token;
+        const headers = currentToken ? { Authorization: `Bearer ${currentToken}` } : {};
+        api.post('/viajes/completar', { viajeId: viajeIdResuelto }, { headers, timeout: 12000 })
+          .catch((apiErr) => {
+            logger.warn("⚠️ [CIMCO-COMPLETAR-REST] Fallo no bloqueante al sincronizar cierre con Core:", apiErr?.message || apiErr);
+          });
+      }
+
       await updateDoc(viajeRef, {
         estado: nuevoEstado,
         [`fecha_${nuevoEstado.toLowerCase()}`]: serverTimestamp()
@@ -1247,10 +1288,12 @@ export default function HomeMototaxi() {
       {mostrarModalCalificacion && datosParaCalificar && (
         <ModalCalificacion
           isOpen={mostrarModalCalificacion}
-          onClose={() => setMostrarModalCalificacion(false)}
-          viajeId={datosParaCalificar.id}
-          nombreEvaluado={datosParaCalificar.clienteNombre}
-          rolEvaluado="pasajero"
+          idViaje={datosParaCalificar.id}
+          rolUsuario="conductor"
+          onFinalizarCalificacion={() => {
+            setMostrarModalCalificacion(false);
+            setDatosParaCalificar(null);
+          }}
         />
       )}
 
