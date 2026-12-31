@@ -1,13 +1,14 @@
-// Versión Arquitectura: V13.2 - Soporte res.data.data REST, Filtro Multi-Estado NoSQL y Fallback origenTexto/destinoTexto
+// Versión Arquitectura: V13.3 - Soporte res.data.data REST, Filtro Multi-Estado NoSQL, viajeId y Botón de Actualización Manual
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\mototaxi\HistorialMototaxi.jsx
  * Misión: Renderizar la bitácora de rutas completadas en la red de mototaxi consumiendo la API REST de Express/MongoDB
  *        con fallback resiliente a Firestore y ordenamiento en memoria para mitigar ausencias de índices compuestos.
  * Estilo: CIMCO-UI V9.3 Dark Mode Premium Glassmorphism (Acento Cían/Esmeralda).
- * Ajustes V13.2:
- *  - Soporte para `res.data.data` en la respuesta REST de `obtenerHistorialViajes`.
- *  - Filtro `in` en fallback Firestore (`['COMPLETADO', 'FINALIZADO', 'finalizado', 'completado']`).
- *  - Soporte para `viaje.origenTexto` y `viaje.destinoTexto` en `formatDireccion` cuando el objeto carece de `direccion`.
+ * Ajustes V13.3:
+ *  - Botón de sincronización manual en el encabezado junto al contador de rutas.
+ *  - Soporte para `viaje.viajeId` además de `id` y `_id` en `key` e identificador visual.
+ *  - Formato de moneda explícito `es-CO` en la tarifa recaudada.
+ *  - Mantiene V13.2: `res.data.data` REST, filtro `in` multi-estado en Firestore y `origenTexto`/`destinoTexto`.
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -135,9 +136,20 @@ const HistorialMototaxi = () => {
                             <p className="text-[10px] text-zinc-500 uppercase tracking-wider font-bold mt-0.5">Bitácora de servicios completados en red urbana</p>
                         </div>
                     </div>
-                    <div className="hidden sm:flex items-center gap-2 bg-zinc-950/60 px-3 py-1.5 rounded-xl border border-white/5 text-[9px] text-zinc-400 uppercase font-bold tracking-widest">
-                        <Bike size={12} className="text-cyan-400" />
-                        <span>{historial?.length || 0} Rutas</span>
+                    <div className="flex items-center gap-2">
+                        <button
+                            type="button"
+                            onClick={handleReintentar}
+                            disabled={loading}
+                            title="Actualizar historial"
+                            className="p-2 rounded-xl bg-zinc-950/60 border border-white/5 text-zinc-400 hover:text-cyan-400 hover:border-cyan-500/30 transition-all disabled:opacity-50 cursor-pointer"
+                        >
+                            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+                        </button>
+                        <div className="hidden sm:flex items-center gap-2 bg-zinc-950/60 px-3 py-1.5 rounded-xl border border-white/5 text-[9px] text-zinc-400 uppercase font-bold tracking-widest">
+                            <Bike size={12} className="text-cyan-400" />
+                            <span>{historial?.length || 0} Rutas</span>
+                        </div>
                     </div>
                 </header>
 
@@ -166,12 +178,13 @@ const HistorialMototaxi = () => {
                         </div>
                     ) : (
                         historial.map(viaje => {
+                            const viajeKey = viaje.id || viaje._id || viaje.viajeId;
                             const tarifaCalculada = parseFloat(viaje.tarifa || viaje.oferta || viaje.valor || viaje.precio || 0);
                             const fechaFormat = formatFecha(viaje.fechaCreacion || viaje.createdAt);
 
                             return (
                                 <div 
-                                    key={viaje.id || viaje._id} 
+                                    key={viajeKey} 
                                     className="backdrop-blur-md bg-[#121214]/80 p-5 rounded-2xl border border-white/5 flex flex-col gap-4 shadow-lg hover:border-white/10 hover:bg-[#121214]/90 transition-all duration-200"
                                 >
                                     {/* Bloque superior financiero del servicio */}
@@ -179,7 +192,7 @@ const HistorialMototaxi = () => {
                                         <div>
                                             <p className="text-[9px] text-zinc-500 uppercase tracking-widest font-bold">Tarifa Recaudada</p>
                                             <p className="text-lg font-black text-emerald-400 tracking-tight mt-0.5">
-                                                ${tarifaCalculada.toLocaleString()} <span className="text-[10px] text-zinc-500 font-normal">COP</span>
+                                                ${tarifaCalculada.toLocaleString('es-CO')} <span className="text-[10px] text-zinc-500 font-normal">COP</span>
                                             </p>
                                         </div>
                                         <div className="flex items-center gap-1.5 text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-lg font-bold uppercase tracking-wider text-[10px] shadow-[0_0_10px_rgba(16,185,129,0.05)]">
@@ -209,7 +222,7 @@ const HistorialMototaxi = () => {
                                     
                                     {/* Metadata Estructural del Documento */}
                                     <div className="flex justify-between items-center text-[9px] text-zinc-500 font-bold uppercase tracking-wider">
-                                        <span>ID: TAXIA-...{String(viaje.id || viaje._id || '').slice(-6).toUpperCase()}</span>
+                                        <span>ID: TAXIA-...{String(viajeKey || '').slice(-6).toUpperCase()}</span>
                                         {fechaFormat && (
                                             <span>REG: {fechaFormat}</span>
                                         )}

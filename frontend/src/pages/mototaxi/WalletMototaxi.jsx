@@ -1,10 +1,10 @@
-// Versión Arquitectura: V12.4 - Eliminación de Logout Agresivo en Perfil y Fallback de Saldo en vivo desde conductores/{uid}
-import React, { useState, useEffect, useCallback } from 'react';
+// Versión Arquitectura: V12.5 - Prioridad de Saldo Contable REST (/billetera/saldo) + Fallback en vivo Firestore (wallets/conductores)
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '@/hooks/useAuth';
 import { db, FIRESTORE_PATHS } from '@/config/firebase';
 import { SALDO_MINIMO_OPERATIVO } from '@/config/constants';
 import { doc, onSnapshot } from 'firebase/firestore';
-import { Wallet, Activity, AlertCircle } from 'lucide-react';
+import { Wallet, Activity, AlertCircle, RefreshCw } from 'lucide-react';
 import BotonRecarga from '@/components/wallet/BotonRecarga';
 import TransactionHistory from '@/components/wallet/TransactionHistory';
 import api from '@/config/api';
@@ -38,7 +38,12 @@ const WalletMototaxi = () => {
     const { user, logout } = useAuth();
     const [balance, setBalance] = useState(0);
     const [cargando, setCargando] = useState(true);
+    const [sincronizandoRest, setSincronizandoRest] = useState(false);
+    const [fuenteSaldo, setFuenteSaldo] = useState('CARGANDO'); // 'REST' | 'FIRESTORE' | 'CARGANDO'
     const [errorUsuario, setErrorUsuario] = useState(null);
+
+    // Evita que un snapshot viejo de Firestore sobrescriba el saldo real ya confirmado por MongoDB
+    const saldoRestConfirmadoRef = useRef(false);
 
     // 🛡️ Blindaje Anti-Undefined: Evaluación defensiva del límite de configuración global
     const limiteMinimoOperativo = Number(SALDO_MINIMO_OPERATIVO) || 2000;
@@ -49,6 +54,39 @@ const WalletMototaxi = () => {
         }
         await ejecutarLogoutDefensivo(logout);
     }, [logout]);
+
+    // 🔄 Consulta directa del saldo contable real en MongoDB vía API REST
+    const consultarSaldoRest = useCallback(async () => {
+        if (!user?.uid) return;
+        setSincronizandoRest(true);
+        try {
+            const currentToken = localStorage.getItem('token') || localStorage.getItem('cimco_token') || user?.token;
+            const headers = currentToken ? { Authorization: `Bearer ${currentToken}` } : {};
+            const res = await api.get('/billetera/saldo', { headers, timeout: 10000 });
+            const saldoApi =
+                res?.data?.saldo ??
+                res?.data?.balance ??
+                res?.data?.data?.saldo ??
+                res?.data?.billetera?.saldo;
+
+            if (saldoApi !== undefined && !isNaN(Number(saldoApi))) {
+                saldoRestConfirmadoRef.current = true;
+                setBalance(Math.max(0, Math.round(Number(saldoApi))));
+                setFuenteSaldo('REST');
+                setErrorUsuario(null);
+            }
+        } catch (err) {
+            if (logger && typeof logger.warn === 'function') {
+                logger.warn("⚠️ [CIMCO-WALLET-REST] Fallo al consultar /billetera/saldo, usando fallback Firestore:", err?.message || err);
+            }
+            if (err?.response?.status === 401) {
+                setErrorUsuario("No se pudo verificar el saldo en el servidor en este momento. Mostrando respaldo en vivo.");
+            }
+        } finally {
+            setSincronizandoRest(false);
+            setCargando(false);
+        }
+    }, [user?.uid, user?.token]);
 
     useEffect(() => {
         let unsubWallet = null;
@@ -62,6 +100,10 @@ const WalletMototaxi = () => {
 
         const conductorUid = user.uid;
         let walletExiste = false;
+        saldoRestConfirmadoRef.current = false;
+
+        // 0. Prioridad Absoluta: Consultar saldo contable real desde MongoDB (/api/billetera/saldo)
+        consultarSaldoRest();
 
         // 1. Sincronización y Validación previa del documento del usuario (NO destructivo si no existe en `usuarios`)
         const pathUsuarios = FIRESTORE_PATHS?.usuarios || FIRESTORE_PATHS?.conductores || 'usuarios';
@@ -74,7 +116,9 @@ const WalletMototaxi = () => {
                     if (logger && typeof logger.warn === 'function') {
                         logger.warn("ℹ️ [CIMCO-FINANCE-SYNC] Documento no hallado en colección de usuarios. Se mantiene sesión activa.");
                     }
-                    setErrorUsuario("Sincronizando perfil operativo desde la red de conductores...");
+                    if (!saldoRestConfirmadoRef.current) {
+                        setErrorUsuario("Sincronizando perfil operativo desde la red de conductores...");
+                    }
                     return;
                 }
                 setErrorUsuario(null);
@@ -111,7 +155,7 @@ const WalletMototaxi = () => {
 
         verificarUsuarioApi();
 
-        // 3. Sincronización del estado financiero (Wallet principal)
+        // 3. Fallback en tiempo real (Wallet principal en Firestore)
         const pathWallets = FIRESTORE_PATHS?.wallets || 'wallets';
         const walletDocRef = doc(db, pathWallets, conductorUid);
 
@@ -120,9 +164,12 @@ const WalletMototaxi = () => {
             (docRef) => {
                 if (docRef?.exists()) {
                     walletExiste = true;
-                    const data = docRef.data();
-                    const saldoCalculado = data?.balance ?? data?.saldo ?? 0;
-                    setBalance(Math.max(0, Math.round(Number(saldoCalculado) || 0)));
+                    if (!saldoRestConfirmadoRef.current) {
+                        const data = docRef.data();
+                        const saldoCalculado = data?.balance ?? data?.saldo ?? 0;
+                        setBalance(Math.max(0, Math.round(Number(saldoCalculado) || 0)));
+                        setFuenteSaldo('FIRESTORE');
+                    }
                 } else {
                     walletExiste = false;
                 }
@@ -139,14 +186,14 @@ const WalletMototaxi = () => {
             }
         );
 
-        // 4. Respaldo en vivo desde `conductores/{uid}` cuando `wallets/{uid}` no existe
+        // 4. Respaldo en vivo desde `conductores/{uid}` cuando `wallets/{uid}` no existe y REST no ha confirmado
         const pathConductores = FIRESTORE_PATHS?.conductores || 'conductores';
         const conductorDocRef = doc(db, pathConductores, conductorUid);
 
         unsubConductor = onSnapshot(
             conductorDocRef,
             (docSnap) => {
-                if (walletExiste) return;
+                if (walletExiste || saldoRestConfirmadoRef.current) return;
 
                 if (docSnap?.exists()) {
                     const data = docSnap.data();
@@ -159,6 +206,7 @@ const WalletMototaxi = () => {
                         user?.saldo ??
                         0;
                     setBalance(Math.max(0, Math.round(Number(saldoConductor) || 0)));
+                    setFuenteSaldo('FIRESTORE');
                     setErrorUsuario(null);
                 } else {
                     const saldoFallback = user?.saldoWallet ?? user?.billetera?.saldo ?? user?.saldo ?? 0;
@@ -179,7 +227,7 @@ const WalletMototaxi = () => {
             if (unsubUser) unsubUser();
             if (unsubConductor) unsubConductor();
         };
-    }, [user?.uid, user?.saldoWallet, user?.billetera?.saldo, user?.saldo, handlePurgaSesion]);
+    }, [user?.uid, user?.saldoWallet, user?.billetera?.saldo, user?.saldo, handlePurgaSesion, consultarSaldoRest]);
 
     const saldoEfectivo = balance;
 
@@ -220,13 +268,34 @@ const WalletMototaxi = () => {
 
             {/* 💳 PANEL DE CONTROL DE SALDO */}
             <div className="bg-[#121214]/80 backdrop-blur-md border border-white/5 p-6 rounded-xl shadow-lg flex flex-col relative overflow-hidden">
-                <div className="absolute top-4 right-4 text-xs font-semibold px-2.5 py-1 bg-white/5 border border-white/10 rounded-lg text-zinc-400 select-none">
-                    COP
+                <div className="absolute top-4 right-4 flex items-center gap-2">
+                    <button
+                        type="button"
+                        onClick={consultarSaldoRest}
+                        disabled={sincronizandoRest}
+                        title="Sincronizar saldo desde el servidor"
+                        className="p-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-zinc-400 hover:text-cyan-400 transition-colors disabled:opacity-50"
+                    >
+                        <RefreshCw size={14} className={sincronizandoRest ? 'animate-spin' : ''} />
+                    </button>
+                    <div className="text-xs font-semibold px-2.5 py-1 bg-white/5 border border-white/10 rounded-lg text-zinc-400 select-none">
+                        COP
+                    </div>
                 </div>
 
                 <div className="relative z-10">
-                    <p className="text-xs text-zinc-400 font-medium mb-1">
-                        Saldo Disponible en Red
+                    <p className="text-xs text-zinc-400 font-medium mb-1 flex items-center gap-2">
+                        <span>Saldo Disponible en Red</span>
+                        {fuenteSaldo === 'REST' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-mono">
+                                REST
+                            </span>
+                        )}
+                        {fuenteSaldo === 'FIRESTORE' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-amber-400 font-mono">
+                                SYNC
+                            </span>
+                        )}
                     </p>
                     <h2 className="text-3xl font-bold text-emerald-400 tracking-tight border-b border-white/5 pb-4 mb-5">
                         ${(balance ?? 0).toLocaleString('es-CO')} COP

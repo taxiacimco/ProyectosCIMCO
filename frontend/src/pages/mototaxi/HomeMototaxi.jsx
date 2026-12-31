@@ -1,14 +1,15 @@
-// Versión Arquitectura: V22.3 - Blindaje de viajeId en cierre/calificación + Sincronización /viajes/completar + Props explícitas en ModalCalificacion
+// Versión Arquitectura: V22.4 - Sincronización REST de Saldo/Historial + Multi-Estado Firestore + Botón de Mapa y Chat en Servicio Activo
 /**
  * Ubicación: frontend/src/pages/mototaxi/HomeMototaxi.jsx
  * Misión: Dashboard táctico para conductores de Mototaxi con telemetría GPS en tiempo real,
- *          saldo sincronizado en vivo sin fallbacks ficticios, aceptación atómica idempotente,
- *          logout defensivo 401, resiliencia ante pérdida de red y estándar visual CIMCO-UI V9.3.
- * Ajustes V22.3:
- *  - Helper `resolverViajeId` (`viajeId || _id || id`) aplicado en `onSnapshot`, `transicionarEstadoViaje` y `aceptarViaje`.
- *  - En `transicionarEstadoViaje('COMPLETADO')`, se invoca `/viajes/completar` en el backend Express/MongoDB
- *    y se fija `datosParaCalificar` de forma inmediata para evitar pérdida de referencia.
- *  - Invocación explícita de `ModalCalificacion` con `idViaje`, `rolUsuario="conductor"` y `onFinalizarCalificacion`.
+ *          saldo sincronizado en vivo desde MongoDB/REST y Firestore, historial multi-estado,
+ *          aceptación atómica idempotente, navegación GPS al pasajero, chat en vivo y CIMCO-UI V9.3.
+ * Ajustes V22.4:
+ *  - `fetchHistorial` ahora acepta `res.data?.data || res.data?.viajes` y fallback Firestore multi-estado.
+ *  - `transicionarEstadoViaje('COMPLETADO')` lee `saldoRestante` de `/viajes/completar` y actualiza `saldoEnVivo` al instante.
+ *  - `useEffect` al montar y al abrir `activeTab === 'billetera'` para consultar `GET /billetera/saldo`.
+ *  - Render de historial compatible con `createdAt` (ISO), `fechaCreacion` (Timestamp), `origenTexto` y `destinoTexto`.
+ *  - Botón "Ver ruta / Abrir en mapa" (Google Maps con coordenadas reales) y panel de Chat en vivo dentro de SERVICIO EN CURSO.
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
@@ -23,7 +24,7 @@ import ModalCalificacion from '@/components/ModalCalificacion';
 import AjustesPerfil from '@/components/shared/AjustesPerfil';
 import {
   MapPin, Navigation, Wallet, Clock, User, LogOut, Loader,
-  Wifi, WifiOff, Settings, Bike
+  Wifi, WifiOff, Settings, Bike, MessageSquare, Send, ExternalLink, X
 } from 'lucide-react';
 
 /**
@@ -79,12 +80,57 @@ const obtenerTarifaViaje = (v) => {
 // 📍 Helpers Unificados de Origen / Destino
 const obtenerOrigenViaje = (v, fallback = 'Ubicación seleccionada') => {
   if (!v || typeof v !== 'object') return fallback;
-  return v.origenDireccion || v.origenManual || v.origen || fallback;
+  if (typeof v.origen === 'string' && v.origen.trim()) return v.origen;
+  return (
+    v.origenTexto ||
+    v.origenDireccion ||
+    v.origenManual ||
+    v.origen?.direccion ||
+    v.origen?.address ||
+    v.origen?.nombre ||
+    fallback
+  );
 };
 
 const obtenerDestinoViaje = (v, fallback = '') => {
   if (!v || typeof v !== 'object') return fallback;
-  return v.destinoDireccion || v.destinoTexto || v.destino || fallback;
+  if (typeof v.destino === 'string' && v.destino.trim()) return v.destino;
+  return (
+    v.destinoTexto ||
+    v.destinoDireccion ||
+    v.destino?.direccion ||
+    v.destino?.address ||
+    v.destino?.nombre ||
+    fallback
+  );
+};
+
+// 🗺️ Helper para construir enlace de Google Maps con coordenadas reales de recogida
+const obtenerUrlMapaRecogida = (viaje) => {
+  const origen = viaje?.origen;
+  if (origen && typeof origen === 'object') {
+    const lat = origen.lat ?? origen.latitude;
+    const lng = origen.lng ?? origen.longitude;
+    if (lat !== undefined && lng !== undefined && !isNaN(Number(lat)) && !isNaN(Number(lng))) {
+      return `https://www.google.com/maps/dir/?api=1&destination=${Number(lat)},${Number(lng)}`;
+    }
+  }
+  const texto = obtenerOrigenViaje(viaje, '');
+  if (texto && texto !== 'Ubicación seleccionada') {
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${texto}, La Jagua de Ibirico, Cesar`)}`;
+  }
+  return null;
+};
+
+// 📅 Helper para formatear fechas de MongoDB (ISO) o Firestore (Timestamp)
+const formatearFechaViaje = (item) => {
+  const raw = item?.createdAt || item?.fechaCreacion || item?.fechacreacion;
+  if (!raw) return 'Fecha reciente';
+  if (typeof raw === 'object' && raw?.seconds) {
+    return new Date(raw.seconds * 1000).toLocaleDateString('es-CO');
+  }
+  const parsed = new Date(raw);
+  return isNaN(parsed.getTime()) ? 'Fecha reciente' : parsed.toLocaleDateString('es-CO');
 };
 
 const UMBRAL_MINIMO_COP = 2000;
@@ -108,6 +154,11 @@ export default function HomeMototaxi() {
   const [datosParaCalificar, setDatosParaCalificar] = useState(null);
   const [errorInterno, setErrorInterno] = useState(null);
   const [saldoEnVivo, setSaldoEnVivo] = useState(null);
+
+  // 💬 Estados de Chat Rápido en Vivo durante SERVICIO EN CURSO
+  const [chatAbierto, setChatAbierto] = useState(false);
+  const [mensajesChat, setMensajesChat] = useState([]);
+  const [nuevoMensaje, setNuevoMensaje] = useState('');
 
   // 🌐 Estado de Conectividad a Internet
   const [isNetworkOnline, setIsNetworkOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
@@ -165,7 +216,7 @@ export default function HomeMototaxi() {
   useEffect(() => { solicitudViajeRef.current = solicitudViaje; }, [solicitudViaje]);
   useEffect(() => { socketRef.current = socket; }, [socket]);
 
-  // 💰 Resolución estricta de saldo real (Fallback $0 COP para impedir operación sin fondos)
+  // 💰 Resolución estricta de saldo real (Prioriza saldoEnVivo desde REST/Socket/Firestore)
   const saldoBase =
     saldoEnVivo ??
     user?.saldoWallet ??
@@ -185,6 +236,33 @@ export default function HomeMototaxi() {
     if (modalidadUpper.includes('INTERMUNICIPAL')) return 0;
     return Math.round(Number(valorCarrera || 0) * 0.10);
   }, []);
+
+  // 🔄 Consulta directa del saldo real en el backend Express/MongoDB
+  const consultarSaldoBackend = useCallback(async () => {
+    if (!conductorId) return;
+    try {
+      const currentToken = localStorage.getItem('token') || localStorage.getItem('cimco_token') || user?.token;
+      const headers = currentToken ? { Authorization: `Bearer ${currentToken}` } : {};
+      const res = await api.get('/billetera/saldo', { headers, timeout: 10000 });
+      const saldoApi =
+        res?.data?.saldo ??
+        res?.data?.balance ??
+        res?.data?.data?.saldo ??
+        res?.data?.billetera?.saldo;
+      if (saldoApi !== undefined && !isNaN(Number(saldoApi))) {
+        setSaldoEnVivo(Math.max(0, Math.round(Number(saldoApi))));
+      }
+    } catch (err) {
+      logger.warn("⚠️ [CIMCO-SALDO-REST] No se pudo consultar /billetera/saldo:", err?.message || err);
+    }
+  }, [conductorId, user?.token]);
+
+  // Al montar y cada vez que se abre la pestaña BILLETERA, sincronizar saldo desde MongoDB
+  useEffect(() => {
+    if (activeTab === 'billetera' || saldoEnVivo === null) {
+      consultarSaldoBackend();
+    }
+  }, [activeTab, consultarSaldoBackend, saldoEnVivo]);
 
   // 🛡️ Guarda de seguridad: Desconecta si no hay ID válido o si el saldo cae bajo $2.000 COP estando libre
   useEffect(() => {
@@ -366,12 +444,11 @@ export default function HomeMototaxi() {
   }, [isOnline, user?.uid]);
 
   // ==================================================================
-  // 3. GOBERNANZA DEL CANAL WEBSOCKET CENTRALIZADO
+  // 3. GOBERNANZA DEL CANAL WEBSOCKET CENTRALIZADO + CHAT EN VIVO
   // ==================================================================
   useEffect(() => {
     if (!socket || !conductorId) return;
 
-    // Actualización reactiva de saldo desde el backend (cuando el Admin recarga o se cobra comisión)
     const handleSaldoActualizado = (payload) => {
       const nuevo = payload?.nuevoSaldo ?? payload?.saldo;
       if (nuevo !== undefined && !isNaN(Number(nuevo))) {
@@ -380,14 +457,69 @@ export default function HomeMototaxi() {
       }
     };
 
+    const handleMensajeChat = (payload) => {
+      if (!payload?.texto) return;
+      const viajeActivoId = resolverViajeId(servicioActivoRef.current);
+      if (payload.viajeId && viajeActivoId && String(payload.viajeId) !== String(viajeActivoId)) return;
+      setMensajesChat((prev) => [
+        ...prev,
+        {
+          id: `${Date.now()}_${Math.random()}`,
+          remitente: payload.remitente || 'pasajero',
+          texto: payload.texto,
+          hora: new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' })
+        }
+      ]);
+    };
+
     socket.on('saldo_actualizado', handleSaldoActualizado);
     socket.on('saldo_actualizado_cliente', handleSaldoActualizado);
+    socket.on('mensaje_chat_viaje', handleMensajeChat);
 
     return () => {
       socket.off('saldo_actualizado', handleSaldoActualizado);
       socket.off('saldo_actualizado_cliente', handleSaldoActualizado);
+      socket.off('mensaje_chat_viaje', handleMensajeChat);
     };
   }, [socket, conductorId]);
+
+  // Limpiar mensajes cuando termina o cambia el viaje activo
+  useEffect(() => {
+    if (!servicioActivo) {
+      setMensajesChat([]);
+      setChatAbierto(false);
+    }
+  }, [servicioActivo]);
+
+  const enviarMensajeChat = (e) => {
+    e.preventDefault();
+    const texto = nuevoMensaje.trim();
+    const viajeId = resolverViajeId(servicioActivo);
+    if (!texto || !viajeId) return;
+
+    const msgObj = {
+      viajeId,
+      remitente: 'conductor',
+      nombre: formDataRef.current.nombre || nombreConductor,
+      texto,
+      timestamp: new Date().toISOString()
+    };
+
+    if (socket && (socket.connected || isConnected)) {
+      socket.emit('enviar_mensaje_chat', msgObj);
+    }
+
+    setMensajesChat((prev) => [
+      ...prev,
+      {
+        id: `${Date.now()}_local`,
+        remitente: 'conductor',
+        texto,
+        hora: new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' })
+      }
+    ]);
+    setNuevoMensaje('');
+  };
 
   useEffect(() => {
     if (isOnline) {
@@ -583,7 +715,7 @@ export default function HomeMototaxi() {
   };
 
   // ==================================================================
-  // 4. HISTORIAL URBANO RESILIENTE (REST + FALLBACK FIRESTORE)
+  // 4. HISTORIAL URBANO RESILIENTE (REST res.data.data + FALLBACK MULTI-ESTADO)
   // ==================================================================
   const fetchHistorial = useCallback(async () => {
     const conductorIdTarget = user?.uid || user?.id || user?._id || conductorId;
@@ -597,8 +729,13 @@ export default function HomeMototaxi() {
 
     try {
       const res = await api.get(`/viajes/historial?conductorId=${conductorIdTarget}`);
-      if (res.data?.success && Array.isArray(res.data?.viajes)) {
-        setHistorial(res.data.viajes);
+      const viajesRest =
+        res?.data?.data ||
+        res?.data?.viajes ||
+        (Array.isArray(res?.data) ? res.data : null);
+
+      if (Array.isArray(viajesRest)) {
+        setHistorial(viajesRest);
         setCargandoHistorial(false);
         return;
       }
@@ -616,7 +753,7 @@ export default function HomeMototaxi() {
       const q = query(
         collection(db, pathViajes),
         where('conductorId', '==', conductorIdTarget),
-        where('estado', '==', 'COMPLETADO')
+        where('estado', 'in', ['COMPLETADO', 'FINALIZADO', 'finalizado', 'completado'])
       );
 
       const snapshot = await getDocs(q);
@@ -872,11 +1009,21 @@ export default function HomeMototaxi() {
       const pathViajes = FIRESTORE_PATHS?.viajes || 'viajes';
       const viajeRef = doc(db, pathViajes, viajeIdResuelto);
 
-      // 🔄 Sincronización con el Core Express/MongoDB al completar el viaje
+      // 🔄 Sincronización con el Core Express/MongoDB al completar el viaje + actualización inmediata de saldo
       if (nuevoEstado === 'COMPLETADO') {
         const currentToken = localStorage.getItem('token') || localStorage.getItem('cimco_token') || user?.token;
         const headers = currentToken ? { Authorization: `Bearer ${currentToken}` } : {};
         api.post('/viajes/completar', { viajeId: viajeIdResuelto }, { headers, timeout: 12000 })
+          .then((res) => {
+            const saldoRestante =
+              res?.data?.saldoRestante ??
+              res?.data?.saldoFinalConductor ??
+              res?.data?.nuevoSaldo ??
+              res?.data?.data?.saldoRestante;
+            if (saldoRestante !== undefined && !isNaN(Number(saldoRestante))) {
+              setSaldoEnVivo(Math.max(0, Math.round(Number(saldoRestante))));
+            }
+          })
           .catch((apiErr) => {
             logger.warn("⚠️ [CIMCO-COMPLETAR-REST] Fallo no bloqueante al sincronizar cierre con Core:", apiErr?.message || apiErr);
           });
@@ -905,6 +1052,7 @@ export default function HomeMototaxi() {
 
   const currentDriverName = formData.nombre || nombreConductor || 'CONDUCTOR';
   const currentPlate = formData.placa || 'SIN PLACA';
+  const urlMapaRecogida = servicioActivo ? obtenerUrlMapaRecogida(servicioActivo) : null;
 
   if (modoEdicionAjustes) {
     return (
@@ -1047,7 +1195,7 @@ export default function HomeMototaxi() {
                     {servicioActivo.estado}
                   </span>
                 </div>
-                <div className="space-y-3 mb-6 text-left">
+                <div className="space-y-3 mb-5 text-left">
                   <p className="text-sm font-bold text-white flex items-center gap-2">
                     <User className="w-4 h-4 text-sky-400" />
                     {servicioActivo.clienteNombre || servicioActivo.nombrePasajero || 'Pasajero CIMCO'}
@@ -1066,6 +1214,94 @@ export default function HomeMototaxi() {
                     ${obtenerTarifaViaje(servicioActivo).toLocaleString('es-CO')} COP
                   </p>
                 </div>
+
+                {/* 🗺️ ACCIONES RÁPIDAS: MAPA DE RECOGIDA + CHAT CON PASAJERO */}
+                <div className="grid grid-cols-2 gap-2.5 mb-4">
+                  {urlMapaRecogida ? (
+                    <a
+                      href={urlMapaRecogida}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 font-bold text-[11px] uppercase tracking-wider transition-all"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Ver ruta / Mapa</span>
+                    </a>
+                  ) : (
+                    <div className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-slate-800/40 border border-white/5 text-slate-500 font-bold text-[11px] uppercase">
+                      <MapPin className="w-3.5 h-3.5" />
+                      <span>Sin GPS origen</span>
+                    </div>
+                  )}
+
+                  <button
+                    onClick={() => setChatAbierto((prev) => !prev)}
+                    className={`flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border font-bold text-[11px] uppercase tracking-wider transition-all ${
+                      chatAbierto
+                        ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                        : 'bg-zinc-900/70 hover:bg-zinc-800 border-white/10 text-slate-200'
+                    }`}
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Chat ({mensajesChat.length})</span>
+                  </button>
+                </div>
+
+                {/* 💬 PANEL DESPLEGABLE DE CHAT RÁPIDO EN VIVO */}
+                {chatAbierto && (
+                  <div className="mb-4 bg-[#0d0e12]/90 border border-white/10 rounded-xl p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
+                      <span className="text-[10px] font-bold text-sky-400 uppercase tracking-wider">
+                        Chat con Pasajero (ID ...{resolverViajeId(servicioActivo).slice(-5).toUpperCase()})
+                      </span>
+                      <button
+                        onClick={() => setChatAbierto(false)}
+                        className="text-slate-400 hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1 text-left">
+                      {mensajesChat.length === 0 ? (
+                        <p className="text-[11px] text-slate-500 text-center py-3">
+                          Aún no hay mensajes. Escribe al pasajero para coordinar la recogida.
+                        </p>
+                      ) : (
+                        mensajesChat.map((m) => (
+                          <div
+                            key={m.id}
+                            className={`p-2 rounded-lg text-xs max-w-[85%] ${
+                              m.remitente === 'conductor'
+                                ? 'ml-auto bg-sky-500/20 border border-sky-500/30 text-sky-100'
+                                : 'mr-auto bg-zinc-800 border border-white/10 text-slate-200'
+                            }`}
+                          >
+                            <p>{m.texto}</p>
+                            <span className="text-[9px] text-slate-400 block mt-0.5 text-right">{m.hora}</span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    <form onSubmit={enviarMensajeChat} className="flex gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={nuevoMensaje}
+                        onChange={(e) => setNuevoMensaje(e.target.value)}
+                        placeholder="Escribe un mensaje..."
+                        className="flex-1 bg-zinc-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-500/50"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!nuevoMensaje.trim()}
+                        className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-white disabled:opacity-40 transition-all"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                      </button>
+                    </form>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-3">
                   {servicioActivo.estado === 'ACEPTADO' && (
@@ -1224,10 +1460,13 @@ export default function HomeMototaxi() {
             ) : historial.length > 0 ? (
               <div className="space-y-2 max-h-80 overflow-y-auto text-left pr-1">
                 {historial.map((item) => (
-                  <div key={item.id} className="bg-[#181920] p-3 rounded-xl border border-white/5 flex justify-between items-center">
+                  <div key={item.id || item._id || item.viajeId} className="bg-[#181920] p-3 rounded-xl border border-white/5 flex justify-between items-center">
                     <div>
-                      <p className="text-xs font-bold text-white">{obtenerOrigenViaje(item, 'Carrera Local')}</p>
-                      <p className="text-[10px] text-slate-400">{item.fechaCreacion ? new Date(item.fechaCreacion.seconds * 1000).toLocaleDateString() : 'Fecha reciente'}</p>
+                      <p className="text-xs font-bold text-white">
+                        {obtenerOrigenViaje(item, 'Carrera Local')}
+                        {obtenerDestinoViaje(item) ? ` → ${obtenerDestinoViaje(item)}` : ''}
+                      </p>
+                      <p className="text-[10px] text-slate-400">{formatearFechaViaje(item)}</p>
                     </div>
                     <span className="text-xs font-mono font-bold text-emerald-400">${obtenerTarifaViaje(item).toLocaleString('es-CO')}</span>
                   </div>
