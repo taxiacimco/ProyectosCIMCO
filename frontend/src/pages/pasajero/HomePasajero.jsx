@@ -1,4 +1,4 @@
-// Versión Arquitectura: V21.56 - Integración api (Axios), navegación Historial y limpieza de sección billetera muerta
+// Versión Arquitectura: V21.57 - Alineación estado 'SOLICITADO', props completas BilleteraPasajeroModal, alias foto/avatar/photoURL y lectura de campo 'saldo'
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\pasajero\HomePasajero.jsx
  * Misión: Interfaz táctica de transporte para pasajeros con visibilidad de mapa optimizada (OpenStreetMap),
@@ -19,18 +19,18 @@ import { useWallet } from '@/hooks/useWallet';
 import { useSocket } from '@/hooks/useSocket';
 import authService from '@/services/authService';
 import { MapContainer, TileLayer, Marker, Popup, Circle, useMap } from 'react-leaflet';
-import { 
-  Navigation, 
-  MapPin, 
-  Bike, 
-  Car, 
-  Wallet, 
-  Send, 
-  ShieldCheck, 
-  LogOut, 
-  Radio, 
-  UserCheck, 
-  Clock, 
+import {
+  Navigation,
+  MapPin,
+  Bike,
+  Car,
+  Wallet,
+  Send,
+  ShieldCheck,
+  LogOut,
+  Radio,
+  UserCheck,
+  Clock,
   Sparkles,
   Compass,
   CheckCircle,
@@ -76,7 +76,7 @@ const LA_JAGUA_COORDS = [9.5641, -73.3351];
 // 📐 Fórmula Haversine para calcular distancia radial en km
 const calcularDistanciaKm = (lat1, lon1, lat2, lon2) => {
   if (!lat1 || !lon1 || !lat2 || !lon2) return 999;
-  const R = 6371; 
+  const R = 6371;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLon = ((lon2 - lon1) * Math.PI) / 180;
   const a =
@@ -126,14 +126,14 @@ const ActualizadorMapa = ({ centro }) => {
 export default function HomePasajero() {
   const { user, logout, token } = useAuth();
   const navigate = useNavigate();
-  
+
   // 🔌 Canal de Telemetría Sockets Centralizado mediante Hook Unificado
   const { socket, isConnected } = useSocket();
 
   // 💳 Integración del Hook Unificado de Billetera (Delegación de WebSockets y Estado Reactivo)
   const walletContext = useWallet();
-  const saldoHook = typeof walletContext?.saldo === 'number' 
-    ? walletContext.saldo 
+  const saldoHook = typeof walletContext?.saldo === 'number'
+    ? walletContext.saldo
     : (typeof walletContext?.balance === 'number' ? walletContext.balance : null);
 
   // 🛡️ Integración Hook Perimetral de Monitoreo GPS y Guardas Anti-Undefined
@@ -142,14 +142,14 @@ export default function HomePasajero() {
   // Matrices de Estado Reactivo
   const [coordenadas, setCoordenadas] = useState(LA_JAGUA_COORDS);
   const [conductoresActivos, setConductoresActivos] = useState([]);
-  
+
   // 🤝 Matriz para Subasta Dinámica de Ofertas Recibidas
   const [ofertas, setOfertas] = useState([]);
 
   // 🚕 Modalidades: 'mototaxi' | 'motoparrillero' | 'motocarga' | 'intermunicipal'
   const [tipoServicio, setTipoServicio] = useState('mototaxi');
   const [cooperativaSeleccionada, setCooperativaSeleccionada] = useState('');
-  
+
   const [metodoPago, setMetodoPago] = useState('EFECTIVO'); // 'EFECTIVO' | 'BILLETERA'
   const [origenText, setOrigenText] = useState('Ubicación actual (GPS)');
   const [origenManual, setOrigenManual] = useState('');
@@ -157,18 +157,18 @@ export default function HomePasajero() {
   const [valorEstimado, setValorEstimado] = useState(0);
   const [numeroPasajeros, setNumeroPasajeros] = useState(1);
   const [tarifaPropuesta, setTarifaPropuesta] = useState('');
-  const [estadoViaje, setEstadoViaje] = useState('IDLE'); 
+  const [estadoViaje, setEstadoViaje] = useState('IDLE');
   const [datosConductor, setDatosConductor] = useState(null);
   const [rideId, setRideId] = useState(null);
   const [procesandoPeticion, setProcesandoPeticion] = useState(false);
   const [errorInterno, setErrorInterno] = useState('');
   const [mostrarModalCalificacion, setMostrarModalCalificacion] = useState(false);
   const [mensajeExpirado, setMensajeExpirado] = useState('');
-  
+
   // 🗲 Estados de la UI / Perfil / Billetera Modal
   const [mostrarModalPerfil, setMostrarModalPerfil] = useState(false);
   const [isWalletOpen, setIsWalletOpen] = useState(false);
-  
+
   // 🔄 Sincronización dinámica de perfil extendido desde Firestore
   const [perfilFirestore, setPerfilFirestore] = useState({
     nombre: 'Cargando...',
@@ -181,7 +181,7 @@ export default function HomePasajero() {
   const saldoEfectivo = typeof saldoHook === 'number'
     ? saldoHook
     : (typeof perfilFirestore.saldoBilletera === 'number' ? perfilFirestore.saldoBilletera : 0);
-  
+
   const uidUsuario = user?.uid || user?.id || user?._id || 'ANÓNIMO';
   const idPasajeroCorto = String(uidUsuario).slice(0, 8);
 
@@ -206,9 +206,9 @@ export default function HomePasajero() {
         setConductoresActivos((prev) => {
           const existe = prev.some((c) => c.id === data.conductorId);
           if (existe) {
-            return prev.map((c) => 
-              c.id === data.conductorId 
-                ? { ...c, coordenadas: { lat: data.lat, lng: data.lng } } 
+            return prev.map((c) =>
+              c.id === data.conductorId
+                ? { ...c, coordenadas: { lat: data.lat, lng: data.lng } }
                 : c
             );
           }
@@ -270,22 +270,28 @@ export default function HomePasajero() {
   // 🔄 Streaming reactivo de datos de perfil del Pasajero en Firestore
   useEffect(() => {
     if (!uidUsuario || uidUsuario === 'ANÓNIMO') return;
-    
+
     const pathUsuarios = FIRESTORE_PATHS?.usuarios || 'usuarios';
     const docRefUser = doc(db, pathUsuarios, uidUsuario);
-    
+
     const unsubscribeUser = onSnapshot(docRefUser, (snapshotUser) => {
       let nombreBase = user?.nombre || user?.displayName || 'Pasajero CIMCO';
       let telefonoBase = '';
       let saldoBase = 0;
-      let fotoBase = user?.foto_perfil || user?.fotoPerfil || null;
+      let fotoBase = user?.foto_perfil || user?.fotoPerfil || user?.fotoUrl || user?.foto || user?.avatar || user?.photoURL || null;
 
       if (snapshotUser.exists()) {
         const dataUser = snapshotUser.data();
         nombreBase = dataUser.nombre || dataUser.fullName || nombreBase;
         telefonoBase = dataUser.telefonoMovil || dataUser.telefono || '';
-        saldoBase = typeof dataUser.saldoBilletera === 'number' ? dataUser.saldoBilletera : (typeof dataUser.balance === 'number' ? dataUser.balance : 0);
-        fotoBase = dataUser.foto_perfil || dataUser.fotoPerfil || dataUser.fotoUrl || fotoBase;
+        if (typeof dataUser.saldoBilletera === 'number') {
+          saldoBase = dataUser.saldoBilletera;
+        } else if (typeof dataUser.saldo === 'number') {
+          saldoBase = dataUser.saldo;
+        } else if (typeof dataUser.balance === 'number') {
+          saldoBase = dataUser.balance;
+        }
+        fotoBase = dataUser.foto_perfil || dataUser.fotoPerfil || dataUser.fotoUrl || dataUser.foto || dataUser.avatar || dataUser.photoURL || fotoBase;
       }
 
       setPerfilFirestore((prev) => ({
@@ -315,7 +321,7 @@ export default function HomePasajero() {
   useEffect(() => {
     const pathConductores = FIRESTORE_PATHS?.conductores || 'conductores';
     const q = query(collection(db, pathConductores));
-    
+
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const unidades = [];
       snapshot.forEach((doc) => {
@@ -338,7 +344,7 @@ export default function HomePasajero() {
 
     const pathViajes = FIRESTORE_PATHS?.viajes || 'viajes';
     const docRef = doc(db, pathViajes, rideId);
-    
+
     const unsubscribe = onSnapshot(docRef, (snapshot) => {
       if (snapshot.exists()) {
         const data = snapshot.data();
@@ -400,7 +406,7 @@ export default function HomePasajero() {
         ...prev,
         nombre: updatedData.nombre || updatedData.fullName || prev.nombre,
         telefono: updatedData.telefonoMovil || updatedData.telefono || prev.telefono,
-        foto_perfil: updatedData.foto_perfil || updatedData.fotoPerfil || updatedData.fotoUrl || prev.foto_perfil
+        foto_perfil: updatedData.foto_perfil || updatedData.fotoPerfil || updatedData.fotoUrl || updatedData.foto || updatedData.avatar || updatedData.photoURL || prev.foto_perfil
       }));
     }
     setMostrarModalPerfil(false);
@@ -447,7 +453,7 @@ export default function HomePasajero() {
 
       const esIntermunicipal = tipoServicio === 'intermunicipal';
       const pathViajes = FIRESTORE_PATHS?.viajes || 'viajes';
-      
+
       const tarifaNum = Number(tarifaPropuesta) || 0;
       const comisionCimco = tarifaNum * 0.10;
       const tarifaNeta = tarifaNum * 0.90;
@@ -475,7 +481,7 @@ export default function HomePasajero() {
         tarifaPropuesta: tarifaNum,
         comisionCimco,
         tarifaNeta,
-        estado: 'BUSCANDO',
+        estado: 'SOLICITADO',
         coordenadasInicio: origenGpsPayload,
         fechaCreacion: serverTimestamp()
       };
@@ -483,7 +489,7 @@ export default function HomePasajero() {
       const docRef = await addDoc(collection(db, pathViajes), payload);
       const idGenerado = docRef.id;
       setRideId(idGenerado);
-      setEstadoViaje('BUSCANDO');
+      setEstadoViaje('SOLICITADO');
 
       try {
         await api.post('/viajes/solicitar', {
@@ -524,7 +530,7 @@ export default function HomePasajero() {
 
       const pathViajes = FIRESTORE_PATHS?.viajes || 'viajes';
       const docRef = doc(db, pathViajes, rideId);
-      
+
       const conductorAsignado = oferta.conductor || {
         id: oferta.conductorId,
         nombre: oferta.nombre || 'Conductor',
@@ -605,7 +611,7 @@ export default function HomePasajero() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans overflow-hidden select-none relative">
-      
+
       {/* ---------------- BARRA SUPERIOR DE LOGÍSTICA & ESTADO ---------------- */}
       <header className="fixed top-0 left-0 w-full backdrop-blur-2xl bg-slate-900/90 border-b border-slate-800 p-3.5 px-6 flex justify-between items-center z-[1000] shadow-2xl">
         <div className="flex items-center gap-3">
@@ -624,8 +630,8 @@ export default function HomePasajero() {
         </div>
 
         <div className="flex items-center gap-3">
-          <button 
-            onClick={() => setMostrarModalPerfil(true)} 
+          <button
+            onClick={() => setMostrarModalPerfil(true)}
             className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700/60 text-slate-200 text-xs font-bold transition-all cursor-pointer"
           >
             <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -645,13 +651,13 @@ export default function HomePasajero() {
 
       {/* ---------------- CUERPO PRINCIPAL (PANEL CONTROL + MAPA OPENSTREETMAP) ---------------- */}
       <div className="pt-[60px] flex-1 flex flex-col md:flex-row h-[calc(100vh-60px)] justify-between relative">
-        
+
         {/* ---------------- BARRA LATERAL / PANEL DE CONTROL ---------------- */}
         <aside className="w-full md:w-[420px] bg-slate-900/90 backdrop-blur-2xl border-r border-slate-800 flex flex-col justify-between z-20 shadow-2xl relative overflow-hidden">
-          
+
           {/* Tarjeta de Perfil Pasajero e Integración de Botón Gatillo Billetera */}
           <div className="p-4 border-b border-slate-800/80 bg-slate-950/40 space-y-3">
-            <div 
+            <div
               onClick={() => setMostrarModalPerfil(true)}
               className="bg-slate-950/70 border border-slate-800 hover:border-amber-500/40 rounded-2xl p-3 flex items-center justify-between cursor-pointer transition-all relative group"
             >
@@ -711,7 +717,7 @@ export default function HomePasajero() {
 
           {/* CONTENIDO PRINCIPAL DEL RADAR */}
           <div className="p-6 space-y-5 overflow-y-auto flex-1">
-            
+
             {estadoViaje === 'IDLE' && (
               <>
                 <div className="flex items-center justify-between">
@@ -986,7 +992,7 @@ export default function HomePasajero() {
             )}
 
             {/* BÚSQUEDA Y PANEL DE SUBASTA EN TIEMPO REAL */}
-            {estadoViaje === 'BUSCANDO' && (
+            {(estadoViaje === 'BUSCANDO' || estadoViaje === 'SOLICITADO') && (
               <div className="space-y-4">
                 {/* Radar de Búsqueda Activa */}
                 <div className="p-5 rounded-2xl border border-amber-500/30 bg-slate-950/90 backdrop-blur-md relative overflow-hidden shadow-2xl flex flex-col items-center justify-center text-center">
@@ -1021,8 +1027,8 @@ export default function HomePasajero() {
                   ) : (
                     <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
                       {ofertas.map((oferta) => (
-                        <div 
-                          key={oferta.conductorId || oferta.ofertaId} 
+                        <div
+                          key={oferta.conductorId || oferta.ofertaId}
                           className="p-3 bg-slate-900/90 border border-slate-800 rounded-xl flex justify-between items-center hover:border-amber-500/40 transition-all"
                         >
                           <div className="space-y-0.5">
@@ -1124,7 +1130,7 @@ export default function HomePasajero() {
 
         {/* ---------------- MAPA VISUALMENTE CLARO & MODERNO (OPENSTREETMAP) ---------------- */}
         <main className="flex-1 h-[50vh] md:h-auto relative bg-slate-950 z-10">
-          
+
           <MapContainer
             center={coordenadas}
             zoom={15}
@@ -1163,8 +1169,8 @@ export default function HomePasajero() {
 
             {/* Marcadores de Flota Activa */}
             {conductoresActivos.map((cond) => (
-              <Marker 
-                key={cond.id} 
+              <Marker
+                key={cond.id}
                 position={[cond.coordenadas.lat, cond.coordenadas.lng]}
                 icon={crearIconoVehiculo(cond.tipoServicio || 'mototaxi')}
               >
@@ -1244,7 +1250,9 @@ export default function HomePasajero() {
         <BilleteraPasajeroModal
           isOpen={isWalletOpen}
           onClose={() => setIsWalletOpen(false)}
+          usuario={user}
           usuarioId={uidUsuario}
+          saldo={saldoEfectivo}
           saldoActual={saldoEfectivo}
           onSuccess={(nuevoSaldo) => {
             if (nuevoSaldo !== undefined && !isNaN(Number(nuevoSaldo))) {
@@ -1271,7 +1279,7 @@ export default function HomePasajero() {
 
       {/* MODAL DE CALIFICACIÓN TRANSACCIONAL */}
       {mostrarModalCalificacion && (
-        <ModalCalificacion 
+        <ModalCalificacion
           isOpen={mostrarModalCalificacion}
           onClose={handleCierreCalificacion}
           rideId={rideId}
@@ -1280,9 +1288,9 @@ export default function HomePasajero() {
       )}
 
       {/* 🛡️ RENDERIZADO CONDICIONAL DEL BLOQUEO PERIMETRAL DE GPS */}
-      <GpsRequiredModal 
-        isOpen={showGpsModal} 
-        onRetry={reintentarGps} 
+      <GpsRequiredModal
+        isOpen={showGpsModal}
+        onRetry={reintentarGps}
       />
 
       <style>{`

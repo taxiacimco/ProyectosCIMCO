@@ -1,15 +1,14 @@
-// Versión Arquitectura: V22.4 - Sincronización REST de Saldo/Historial + Multi-Estado Firestore + Botón de Mapa y Chat en Servicio Activo
+// Versión Arquitectura: V22.5 - Blindaje saldoRestConfirmadoRef (Anti-10000), Historial Unificado (rides/viajes) con Recarga Manual y Avatar en Header
 /**
  * Ubicación: frontend/src/pages/mototaxi/HomeMototaxi.jsx
  * Misión: Dashboard táctico para conductores de Mototaxi con telemetría GPS en tiempo real,
- *          saldo sincronizado en vivo desde MongoDB/REST y Firestore, historial multi-estado,
- *          aceptación atómica idempotente, navegación GPS al pasajero, chat en vivo y CIMCO-UI V9.3.
- * Ajustes V22.4:
- *  - `fetchHistorial` ahora acepta `res.data?.data || res.data?.viajes` y fallback Firestore multi-estado.
- *  - `transicionarEstadoViaje('COMPLETADO')` lee `saldoRestante` de `/viajes/completar` y actualiza `saldoEnVivo` al instante.
- *  - `useEffect` al montar y al abrir `activeTab === 'billetera'` para consultar `GET /billetera/saldo`.
- *  - Render de historial compatible con `createdAt` (ISO), `fechaCreacion` (Timestamp), `origenTexto` y `destinoTexto`.
- *  - Botón "Ver ruta / Abrir en mapa" (Google Maps con coordenadas reales) y panel de Chat en vivo dentro de SERVICIO EN CURSO.
+ *          saldo sincronizado en vivo con prioridad REST (MongoDB) y fallback Firestore,
+ *          historial multi-estado con recarga manual, aceptación atómica idempotente,
+ *          navegación GPS al pasajero, chat en vivo, avatar real en header y CIMCO-UI V9.3.
+ * Ajustes V22.5:
+ *  - `saldoRestConfirmadoRef`: impide que un snapshot viejo de Firestore pise el saldo real de MongoDB.
+ *  - `fetchHistorial` unificado (`rides` / `viajes`), manejo explícito de `errorHistorial`, contador y botón Actualizar.
+ *  - `resolverFotoUsuario` + `formData.fotoUrl` + render de `<img>` en el encabezado y actualización desde `AjustesPerfil`.
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
@@ -24,7 +23,7 @@ import ModalCalificacion from '@/components/ModalCalificacion';
 import AjustesPerfil from '@/components/shared/AjustesPerfil';
 import {
   MapPin, Navigation, Wallet, Clock, User, LogOut, Loader,
-  Wifi, WifiOff, Settings, Bike, MessageSquare, Send, ExternalLink, X
+  Wifi, WifiOff, Settings, Bike, MessageSquare, Send, ExternalLink, X, RefreshCw
 } from 'lucide-react';
 
 /**
@@ -60,6 +59,20 @@ const generarIdempotencyKey = () => {
 const resolverViajeId = (v) => {
   if (!v || typeof v !== 'object') return '';
   return String(v.viajeId || v._id || v.id || '').trim();
+};
+
+// 🖼️ Helper para resolver URL de foto desde cualquier contrato de backend/Firestore
+const resolverFotoUsuario = (u) => {
+  if (!u || typeof u !== 'object') return '';
+  return (
+    u.fotoUrl ||
+    u.foto ||
+    u.foto_perfil ||
+    u.fotoPerfil ||
+    u.avatar ||
+    u.photoURL ||
+    ''
+  );
 };
 
 // 💰 Helper Unificado de Tarifa (Compatible con HomePasajero V21.56 + contratos legacy)
@@ -172,13 +185,15 @@ export default function HomeMototaxi() {
     placa: '',
     vehiculoModelo: '',
     vehiculoColor: '',
-    modalidad: 'Mototaxi'
+    modalidad: 'Mototaxi',
+    fotoUrl: ''
   });
 
   // 📜 Estados para Navegación e Historial
   const [activeTab, setActiveTab] = useState('radar');
   const [historial, setHistorial] = useState([]);
   const [cargandoHistorial, setCargandoHistorial] = useState(false);
+  const [errorHistorial, setErrorHistorial] = useState(null);
 
   const geoWatchRef = useRef(null);
   const formDataRef = useRef(formData);
@@ -187,6 +202,9 @@ export default function HomeMototaxi() {
   const solicitudViajeRef = useRef(solicitudViaje);
   const socketRef = useRef(socket);
   const acceptLockRef = useRef(false);
+
+  // 🛡️ Evita que un snapshot desincronizado de Firestore pise el saldo real ya confirmado por MongoDB REST / Socket
+  const saldoRestConfirmadoRef = useRef(false);
 
   const conductorId = user?.uid || user?.id || user?._id || localStorage.getItem('conductorId');
 
@@ -250,6 +268,7 @@ export default function HomeMototaxi() {
         res?.data?.data?.saldo ??
         res?.data?.billetera?.saldo;
       if (saldoApi !== undefined && !isNaN(Number(saldoApi))) {
+        saldoRestConfirmadoRef.current = true;
         setSaldoEnVivo(Math.max(0, Math.round(Number(saldoApi))));
       }
     } catch (err) {
@@ -279,6 +298,7 @@ export default function HomeMototaxi() {
   useEffect(() => {
     if (user) {
       const nombreCarga = user?.nombre || user?.displayName || user?.nombreCompleto || nombreInicialFallback;
+      const fotoCarga = resolverFotoUsuario(user);
       setNombreConductor(nombreCarga.toUpperCase());
       setFormData({
         nombre: nombreCarga,
@@ -286,13 +306,14 @@ export default function HomeMototaxi() {
         placa: user?.placa || 'SIN PLACA',
         vehiculoModelo: user?.vehiculoModelo || user?.modelo || '',
         vehiculoColor: user?.vehiculoColor || user?.color || '',
-        modalidad: user?.modalidad || user?.tipoServicio || 'Mototaxi'
+        modalidad: user?.modalidad || user?.tipoServicio || 'Mototaxi',
+        fotoUrl: fotoCarga
       });
     }
   }, [user, nombreInicialFallback]);
 
   // ==================================================================
-  // 1. ESCUCHA REACTIVA DE IDENTIDAD Y SALDO EN FIRESTORE
+  // 1. ESCUCHA REACTIVA DE IDENTIDAD Y SALDO FALLBACK EN FIRESTORE
   // ==================================================================
   useEffect(() => {
     let unsubscribe = null;
@@ -305,8 +326,10 @@ export default function HomeMototaxi() {
       if (docSnap.exists()) {
         const data = docSnap.data();
         const nombreCompleto = data?.nombre || data?.displayName || data?.nombreCompleto || nombreInicialFallback;
+        const fotoDoc = resolverFotoUsuario(data);
 
-        if (data?.saldo !== undefined || data?.billetera?.saldo !== undefined) {
+        // 🛡️ Solo usar saldo de Firestore si MongoDB REST / Socket aún no han confirmado el saldo real
+        if (!saldoRestConfirmadoRef.current && (data?.saldo !== undefined || data?.billetera?.saldo !== undefined)) {
           const saldoDoc = Math.round(Number(data?.saldo ?? data?.billetera?.saldo ?? 0));
           setSaldoEnVivo(saldoDoc);
         }
@@ -319,7 +342,8 @@ export default function HomeMototaxi() {
           placa: data?.placa || prev.placa,
           vehiculoModelo: data?.vehiculoModelo || data?.modelo || prev.vehiculoModelo,
           vehiculoColor: data?.vehiculoColor || data?.color || prev.vehiculoColor,
-          modalidad: data?.modalidad || data?.tipoServicio || prev.modalidad
+          modalidad: data?.modalidad || data?.tipoServicio || prev.modalidad,
+          fotoUrl: fotoDoc || prev.fotoUrl
         }));
       }
     }, (error) => {
@@ -452,6 +476,7 @@ export default function HomeMototaxi() {
     const handleSaldoActualizado = (payload) => {
       const nuevo = payload?.nuevoSaldo ?? payload?.saldo;
       if (nuevo !== undefined && !isNaN(Number(nuevo))) {
+        saldoRestConfirmadoRef.current = true;
         setSaldoEnVivo(Math.max(0, Math.round(Number(nuevo))));
         setErrorInterno(null);
       }
@@ -726,6 +751,7 @@ export default function HomeMototaxi() {
     }
 
     setCargandoHistorial(true);
+    setErrorHistorial(null);
 
     try {
       const res = await api.get(`/viajes/historial?conductorId=${conductorIdTarget}`);
@@ -749,7 +775,7 @@ export default function HomeMototaxi() {
     }
 
     try {
-      const pathViajes = FIRESTORE_PATHS?.rides || FIRESTORE_PATHS?.viajes || 'viajes';
+      const pathViajes = FIRESTORE_PATHS?.rides || FIRESTORE_PATHS?.viajes || 'rides';
       const q = query(
         collection(db, pathViajes),
         where('conductorId', '==', conductorIdTarget),
@@ -768,6 +794,7 @@ export default function HomeMototaxi() {
       setHistorial(docs);
     } catch (noSqlErr) {
       logger.error("❌ Fallo en fallback NoSQL:", noSqlErr);
+      setErrorHistorial("No se pudo cargar el historial en este momento.");
     } finally {
       setCargandoHistorial(false);
     }
@@ -1021,6 +1048,7 @@ export default function HomeMototaxi() {
               res?.data?.nuevoSaldo ??
               res?.data?.data?.saldoRestante;
             if (saldoRestante !== undefined && !isNaN(Number(saldoRestante))) {
+              saldoRestConfirmadoRef.current = true;
               setSaldoEnVivo(Math.max(0, Math.round(Number(saldoRestante))));
             }
           })
@@ -1052,6 +1080,7 @@ export default function HomeMototaxi() {
 
   const currentDriverName = formData.nombre || nombreConductor || 'CONDUCTOR';
   const currentPlate = formData.placa || 'SIN PLACA';
+  const currentDriverPhoto = formData.fotoUrl || resolverFotoUsuario(user);
   const urlMapaRecogida = servicioActivo ? obtenerUrlMapaRecogida(servicioActivo) : null;
 
   if (modoEdicionAjustes) {
@@ -1061,6 +1090,7 @@ export default function HomeMototaxi() {
         onUpdateSuccess={(datosActualizados) => {
           if (datosActualizados && typeof datosActualizados === 'object') {
             const nuevoNombre = datosActualizados.nombre || datosActualizados.displayName || datosActualizados.nombreCompleto;
+            const nuevaFoto = resolverFotoUsuario(datosActualizados);
             if (nuevoNombre) {
               setNombreConductor(String(nuevoNombre).toUpperCase());
             }
@@ -1071,7 +1101,8 @@ export default function HomeMototaxi() {
               placa: datosActualizados.placa || prev.placa,
               vehiculoModelo: datosActualizados.vehiculoModelo || datosActualizados.modelo || prev.vehiculoModelo,
               vehiculoColor: datosActualizados.vehiculoColor || datosActualizados.color || prev.vehiculoColor,
-              modalidad: datosActualizados.modalidad || datosActualizados.tipoServicio || prev.modalidad
+              modalidad: datosActualizados.modalidad || datosActualizados.tipoServicio || prev.modalidad,
+              fotoUrl: nuevaFoto || prev.fotoUrl
             }));
           }
           setModoEdicionAjustes(false);
@@ -1109,8 +1140,16 @@ export default function HomeMototaxi() {
             title="Configurar Perfil General"
           >
             <div className="bg-[#181920] px-3 py-1.5 rounded-[10px] flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-sky-500/10 border border-sky-500/30 flex items-center justify-center text-sky-400 font-bold shadow-inner shrink-0">
-                <User className="w-4 h-4" />
+              <div className="w-8 h-8 rounded-lg bg-sky-500/10 border border-sky-500/30 flex items-center justify-center text-sky-400 font-bold shadow-inner shrink-0 overflow-hidden">
+                {currentDriverPhoto ? (
+                  <img
+                    src={currentDriverPhoto}
+                    alt={currentDriverName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <User className="w-4 h-4" />
+                )}
               </div>
               <div className="text-left">
                 <p className="text-xs font-bold text-white tracking-wide uppercase max-w-[120px] sm:max-w-[180px] truncate">
@@ -1451,9 +1490,31 @@ export default function HomeMototaxi() {
 
         {activeTab === 'historial' && (
           <div className="w-full max-w-lg bg-[#121214]/80 backdrop-blur-md border border-white/5 rounded-2xl p-6 text-center shadow-xl">
-            <Clock className="w-10 h-10 text-sky-400 mx-auto mb-3" />
-            <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-3">Historial de Carreras</h3>
-            {cargandoHistorial ? (
+            <div className="flex items-center justify-between border-b border-white/10 pb-3 mb-4">
+              <div className="flex items-center gap-2">
+                <Clock className="w-5 h-5 text-sky-400" />
+                <div className="text-left">
+                  <h3 className="text-sm font-bold text-white uppercase tracking-wider leading-none">Historial de Carreras</h3>
+                  <p className="text-[10px] text-slate-400 font-mono mt-0.5">{historial.length} registros</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={fetchHistorial}
+                disabled={cargandoHistorial}
+                title="Actualizar historial"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-[10px] font-bold text-sky-400 uppercase tracking-wider transition-all disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${cargandoHistorial ? 'animate-spin' : ''}`} />
+                <span>Actualizar</span>
+              </button>
+            </div>
+
+            {errorHistorial ? (
+              <div className="py-4 px-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs">
+                {errorHistorial}
+              </div>
+            ) : cargandoHistorial ? (
               <div className="flex justify-center items-center py-6">
                 <Loader className="w-6 h-6 text-sky-400 animate-spin" />
               </div>
@@ -1473,7 +1534,7 @@ export default function HomeMototaxi() {
                 ))}
               </div>
             ) : (
-              <p className="text-xs text-slate-400 mt-1">Sin servicios registrados en el turno actual.</p>
+              <p className="text-xs text-slate-400 mt-1 py-4">Sin servicios registrados en el turno actual.</p>
             )}
           </div>
         )}

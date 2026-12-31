@@ -1,14 +1,15 @@
-// Versión Arquitectura: V13.1 - Eliminación de re-suscripción onSnapshot, blindaje 401/auth y compatibilidad de props en modal e historial
+// Versión Arquitectura: V13.2 - Soporte user?._id y respaldo REST GET /billetera/saldo para confirmación inicial
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\pasajero\WalletPasajero.jsx
  * Misión: Proveer al pasajero una interfaz optimizada para consultar saldo y gestionar recargas vía WhatsApp Central
- *         con blindaje de sesión y actualización reactiva en tiempo real vía useWallet (escucha de eventos actualizar_saldo_pasajero).
+ *         con blindaje de sesión, respaldo REST de confirmación y actualización reactiva en tiempo real vía useWallet.
  * Estilo: CIMCO-UI V9.3 Dark Mode Premium Glassmorphism (Identidad Amarilla).
  */
 
 import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '@/hooks/useAuth';
 import { useWallet } from '@/hooks/useWallet';
+import api from '@/config/api';
 import { db, FIRESTORE_PATHS } from '@/config/firebase';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { Wallet, Activity, CreditCard, AlertCircle, PlusCircle } from 'lucide-react';
@@ -28,6 +29,9 @@ const WalletPasajero = () => {
     const [errorReactor, setErrorReactor] = useState(null);
     const [isModalOpen, setIsModalOpen] = useState(false);
 
+    // Resolución unificada de UID (Firebase / MongoDB / alias)
+    const uidUsuario = user?.uid || user?.id || user?._id;
+
     // Ref para leer el último saldoHook dentro de onSnapshot sin re-suscribir el listener
     const saldoHookRef = useRef(saldoHook);
     useEffect(() => {
@@ -37,9 +41,45 @@ const WalletPasajero = () => {
         }
     }, [saldoHook]);
 
+    // Respaldo REST silencioso si useWallet() no entrega saldo numérico al montar
     useEffect(() => {
-        const uid = user?.uid || user?.id;
-        if (!uid) return;
+        if (!uidUsuario) return;
+        const hookActual = saldoHookRef.current;
+        if (typeof hookActual === 'number' && !isNaN(hookActual)) return;
+
+        let cancelado = false;
+
+        const confirmarSaldoREST = async () => {
+            try {
+                const response = await api.get('/billetera/saldo');
+                const payload = response?.data || {};
+                const saldoRemotoRaw =
+                    payload?.saldo ??
+                    payload?.balance ??
+                    payload?.data?.saldo ??
+                    payload?.data?.balance;
+
+                const saldoRemoto = Number(saldoRemotoRaw);
+                if (!cancelado && saldoRemotoRaw !== undefined && saldoRemotoRaw !== null && Number.isFinite(saldoRemoto)) {
+                    const hookVigente = saldoHookRef.current;
+                    if (typeof hookVigente !== 'number' || isNaN(hookVigente)) {
+                        setBalance(saldoRemoto);
+                    }
+                }
+            } catch (restErr) {
+                console.warn("⚠️ [BILLETERA-REST] No se pudo confirmar saldo vía GET /billetera/saldo:", restErr?.message || restErr);
+            }
+        };
+
+        confirmarSaldoREST();
+
+        return () => {
+            cancelado = true;
+        };
+    }, [uidUsuario]);
+
+    useEffect(() => {
+        if (!uidUsuario) return;
 
         setErrorReactor(null);
 
@@ -47,7 +87,7 @@ const WalletPasajero = () => {
         const pathColeccion = FIRESTORE_PATHS?.wallets || FIRESTORE_PATHS?.billeteras || 'wallets';
 
         const unsubscribe = onSnapshot(
-            doc(db, pathColeccion, uid),
+            doc(db, pathColeccion, uidUsuario),
             (docRef) => {
                 const hookActual = saldoHookRef.current;
                 const tieneSaldoHook = typeof hookActual === 'number' && !isNaN(hookActual);
@@ -89,9 +129,7 @@ const WalletPasajero = () => {
         );
 
         return () => unsubscribe();
-    }, [user?.uid, user?.id, logout]);
-
-    const uidUsuario = user?.uid || user?.id;
+    }, [uidUsuario, logout]);
 
     // Consolidación de saldo efectivo con prioridad al hook reactivo `useWallet`
     const saldoEfectivo = typeof saldoHook === 'number' && !isNaN(saldoHook) ? saldoHook : balance;

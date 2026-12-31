@@ -1,4 +1,4 @@
-// Versión Arquitectura: V12.8 - Verificación de Importación Unificada AjustesPerfil y Sincronización de Contexto
+// Versión Arquitectura: V12.9 - Actualización de correo post-edición y soporte completo de alias avatar/photoURL
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\pasajero\PerfilPasajero.jsx
  * Misión: Expediente de identidad del pasajero con integración al editor unificado AjustesPerfil, refresco dinámico post-mutación, consumo seguro mediante Axios y navegación alineada a /pasajero.
@@ -46,7 +46,7 @@ const PerfilPasajero = () => {
                     telefono: payload?.telefono || payload?.phone || payload?.telefonoMovil || 'Sin registrar',
                     nivelSeguridad: payload?.nivelSeguridad || payload?.securityLevel || 'Verificado Root',
                     viajesTotales: Number(payload?.viajesTotales || payload?.totalRides || 0),
-                    fotoUrl: payload?.fotoUrl || payload?.foto || payload?.foto_perfil || ''
+                    fotoUrl: payload?.fotoUrl || payload?.foto_perfil || payload?.fotoPerfil || payload?.foto || payload?.avatar || payload?.photoURL || ''
                 });
             } else {
                 throw new Error("Estructura de respuesta no válida o no mapeada por el core.");
@@ -62,7 +62,7 @@ const PerfilPasajero = () => {
                 telefono: user?.telefono || user?.phone || user?.telefonoMovil || 'Sin registrar',
                 nivelSeguridad: 'Verificado Local',
                 viajesTotales: 0,
-                fotoUrl: user?.fotoUrl || user?.foto || user?.foto_perfil || ''
+                fotoUrl: user?.fotoUrl || user?.foto_perfil || user?.fotoPerfil || user?.foto || user?.avatar || user?.photoURL || ''
             });
         } finally {
             setLoading(false);
@@ -79,8 +79,16 @@ const PerfilPasajero = () => {
             setPerfil((prev) => ({
                 ...prev,
                 nombre: datosActualizados.nombre || datosActualizados.name || prev?.nombre,
+                correo: datosActualizados.correo || datosActualizados.email || prev?.correo,
                 telefono: datosActualizados.telefonoMovil || datosActualizados.telefono || prev?.telefono,
-                fotoUrl: datosActualizados.foto_perfil || datosActualizados.fotoUrl || prev?.fotoUrl
+                fotoUrl:
+                    datosActualizados.foto_perfil ||
+                    datosActualizados.fotoPerfil ||
+                    datosActualizados.fotoUrl ||
+                    datosActualizados.foto ||
+                    datosActualizados.avatar ||
+                    datosActualizados.photoURL ||
+                    prev?.fotoUrl
             }));
         }
         await obtenerDatosPerfil();

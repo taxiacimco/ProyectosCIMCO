@@ -1,4 +1,4 @@
-// Versión Arquitectura: V13.1 - Blindaje estricto HTTP 401, fallback 'viajes' unificado y claves deterministas en lista
+// Versión Arquitectura: V13.2 - Contrato REST res.data.data, fallback multi-colección ('viajes'/'rides'), multi-estado ('COMPLETADO'/'FINALIZADO') y tarifaPropuesta/valorEstimado
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\pasajero\HistorialViajes.jsx
  * Misión: Renderizar el historial operativo del pasajero consumiendo la API REST de Express/MongoDB
@@ -16,6 +16,8 @@ import { Calendar, MapPin, Loader, AlertTriangle, CheckCircle, Wallet, QrCode, B
 // 🚀 Gobernanza de Rutas: Inyección de la utilidad con Alias Absoluto
 import { formatFechaColombia } from '@/utils/dateFormatter';
 
+const ESTADOS_CERRADOS = ['COMPLETADO', 'FINALIZADO'];
+
 const HistorialViajes = () => {
     const { user, logout } = useAuth();
     const [viajes, setViajes] = useState([]);
@@ -32,17 +34,60 @@ const HistorialViajes = () => {
 
     const normalizeViaje = (payload, index = 0) => {
         const rawPay = payload || {};
+        const estadoNorm = String(rawPay?.estado || 'COMPLETADO').trim().toUpperCase();
+
         return {
             id: rawPay.id || rawPay._id || rawPay.viajeId || `viaje-${index}`,
             ...rawPay,
-            estado: rawPay?.estado || 'COMPLETADO',
-            metodoPago: (rawPay?.metodoPago || rawPay?.paymentMethod || 'EFECTIVO').toUpperCase(),
-            valor: rawPay?.valor || rawPay?.precio || rawPay?.monto || rawPay?.tarifa || 0,
+            estado: estadoNorm,
+            metodoPago: String(rawPay?.metodoPago || rawPay?.paymentMethod || rawPay?.pasarelaPago || 'EFECTIVO').toUpperCase(),
+            valor: rawPay?.valor ?? rawPay?.valorTarifa ?? rawPay?.precio ?? rawPay?.monto ?? rawPay?.tarifa ?? rawPay?.tarifaPropuesta ?? rawPay?.valorEstimado ?? 0,
             distancia: rawPay?.distancia || null,
-            origen: rawPay?.origen || rawPay?.coordenadasInicio || null,
-            destino: rawPay?.destino || rawPay?.coordenadasFin || null,
+            origen: rawPay?.origen || rawPay?.origenManual || rawPay?.coordenadasInicio || null,
+            destino: rawPay?.destino || rawPay?.destinoTexto || rawPay?.coordenadasFin || null,
             fechaCreacion: rawPay?.fechaCreacion || rawPay?.createdAt || rawPay?.timestamp || null
         };
+    };
+
+    const ordenarPorFechaDesc = (lista) => {
+        return [...lista].sort((a, b) => {
+            const getTime = (val) => {
+                if (!val) return 0;
+                if (typeof val === 'object' && val.seconds) return val.seconds * 1000;
+                return new Date(val).getTime() || 0;
+            };
+            return getTime(b.fechaCreacion) - getTime(a.fechaCreacion);
+        });
+    };
+
+    const consultarColeccionFirestore = async (nombreColeccion, uid) => {
+        // Intento con consulta ordenada (requiere índice compuesto en consola Firebase)
+        try {
+            const qIndexed = query(
+                collection(db, nombreColeccion),
+                where('pasajeroId', '==', uid),
+                where('estado', 'in', ESTADOS_CERRADOS),
+                orderBy('fechaCreacion', 'desc')
+            );
+            const snapshot = await getDocs(qIndexed);
+            return snapshot.docs.map((docSnap, idx) =>
+                normalizeViaje({ id: docSnap.id, ...docSnap.data() }, idx)
+            );
+        } catch (indexErr) {
+            console.warn(`⚠️ [CIMCO-FIRESTORE-INDEX] (${nombreColeccion}) Ausencia o falla de índice compuesto. Ejecutando rescate en memoria:`, indexErr?.message || indexErr);
+
+            // Consulta de rescate sin orderBy / in para evitar colapso si falta el índice compuesto
+            const qSimple = query(
+                collection(db, nombreColeccion),
+                where('pasajeroId', '==', uid)
+            );
+            const snapshot = await getDocs(qSimple);
+            const filtrados = snapshot.docs
+                .map((docSnap, idx) => normalizeViaje({ id: docSnap.id, ...docSnap.data() }, idx))
+                .filter((v) => ESTADOS_CERRADOS.includes(String(v.estado || '').trim().toUpperCase()));
+
+            return ordenarPorFechaDesc(filtrados);
+        }
     };
 
     const cargarHistorial = useCallback(async () => {
@@ -62,7 +107,10 @@ const HistorialViajes = () => {
             const endpoint = `${cleanEndpoint}?pasajeroId=${uid}&estado=COMPLETADO`;
 
             const response = await api.get(endpoint);
-            const rawViajes = response?.data?.viajes || (Array.isArray(response?.data) ? response.data : null);
+            const rawViajes =
+                response?.data?.viajes ||
+                response?.data?.data ||
+                (Array.isArray(response?.data) ? response.data : null);
 
             if (rawViajes && Array.isArray(rawViajes)) {
                 const listaNormalizada = rawViajes.map((item, idx) => normalizeViaje(item, idx));
@@ -91,50 +139,32 @@ const HistorialViajes = () => {
             }
         }
 
-        // 🔄 2. FALLBACK SECUNDARIO: CONSULTA A FIRESTORE (Con inmunización de índice compuesto)
+        // 🔄 2. FALLBACK SECUNDARIO: CONSULTA A FIRESTORE (Multi-colección + Multi-estado + Inmunización de índice)
         try {
-            const pathColeccion = FIRESTORE_PATHS?.viajes || 'viajes';
+            const primaryPath = FIRESTORE_PATHS?.viajes || 'viajes';
+            const colecciones = primaryPath === 'rides' ? ['rides', 'viajes'] : [primaryPath, 'rides'];
 
-            // Intento con consulta ordenada (requiere índice compuesto en consola Firebase)
-            try {
-                const qIndexed = query(
-                    collection(db, pathColeccion),
-                    where('pasajeroId', '==', uid),
-                    where('estado', '==', 'COMPLETADO'),
-                    orderBy('fechaCreacion', 'desc')
-                );
-                const snapshot = await getDocs(qIndexed);
-                const lista = snapshot.docs.map((doc, idx) => normalizeViaje({ id: doc.id, ...doc.data() }, idx));
-                setViajes(lista);
-                setLoading(false);
-                return;
-            } catch (indexErr) {
-                console.warn("⚠️ [CIMCO-FIRESTORE-INDEX] Ausencia o falla de índice compuesto. Ejecutando consulta de rescate y ordenamiento en memoria:", indexErr?.message || indexErr);
+            let acumulados = [];
+            const idsVistos = new Set();
 
-                // Consulta de rescate sin orderBy para evitar colapso si falta el índice compuesto
-                const qSimple = query(
-                    collection(db, pathColeccion),
-                    where('pasajeroId', '==', uid)
-                );
-                const snapshot = await getDocs(qSimple);
-                let lista = snapshot.docs
-                    .map((doc, idx) => normalizeViaje({ id: doc.id, ...doc.data() }, idx))
-                    .filter(v => (v.estado || '').toUpperCase() === 'COMPLETADO');
-
-                // Ordenamiento en memoria por fecha descendente
-                lista.sort((a, b) => {
-                    const getTime = (val) => {
-                        if (!val) return 0;
-                        if (typeof val === 'object' && val.seconds) return val.seconds * 1000;
-                        return new Date(val).getTime() || 0;
-                    };
-                    return getTime(b.fechaCreacion) - getTime(a.fechaCreacion);
-                });
-
-                setViajes(lista);
-                setLoading(false);
-                return;
+            for (const nombreCol of colecciones) {
+                try {
+                    const resultados = await consultarColeccionFirestore(nombreCol, uid);
+                    resultados.forEach((item) => {
+                        if (!idsVistos.has(item.id)) {
+                            idsVistos.add(item.id);
+                            acumulados.push(item);
+                        }
+                    });
+                    if (acumulados.length > 0 && nombreCol === primaryPath) {
+                        break;
+                    }
+                } catch (colErr) {
+                    console.warn(`⚠️ [CIMCO-FIRESTORE-COL] Error leyendo colección '${nombreCol}':`, colErr?.message || colErr);
+                }
             }
+
+            setViajes(ordenarPorFechaDesc(acumulados));
         } catch (noSqlErr) {
             console.error("❌ [CIMCO-CRITICAL-HISTORIAL] Fallo en respaldo Firestore NoSQL:", noSqlErr);
             setError("Error de sincronización con la bitácora central. Por favor reintenta la conexión.");
@@ -206,9 +236,10 @@ const HistorialViajes = () => {
                         {viajes.map((viaje) => {
                             const esBilletera = viaje?.metodoPago === 'BILLETERA' || viaje?.metodoPago === 'WALLET';
                             const esQr = viaje?.metodoPago === 'QR';
+                            const etiquetaEstado = viaje?.estado === 'FINALIZADO' ? 'Finalizado' : 'Completado';
 
                             return (
-                                <div 
+                                <div
                                     key={viaje.id}
                                     className="backdrop-blur-md bg-[#121214]/80 border border-white/5 rounded-2xl p-5 shadow-lg transition-all duration-300 hover:border-white/10 hover:bg-[#121214]/90 flex flex-col md:flex-row md:items-center justify-between gap-4 group"
                                 >
@@ -258,11 +289,11 @@ const HistorialViajes = () => {
                                                 {esBilletera ? <Wallet size={10} /> : esQr ? <QrCode size={10} /> : <Banknote size={10} />}
                                                 {viaje?.metodoPago || 'EFECTIVO'}
                                             </span>
-                                            
+
                                             <div className="flex items-center gap-1.5">
                                                 {viaje?.distancia && <span className="text-[9px] font-mono text-zinc-500">{viaje.distancia} Km</span>}
                                                 <span className="text-[9px] px-2 py-0.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded font-bold uppercase tracking-wider flex items-center gap-1 shadow-[0_0_10px_rgba(16,185,129,0.05)]">
-                                                    <CheckCircle size={10} /> Completado
+                                                    <CheckCircle size={10} /> {etiquetaEstado}
                                                 </span>
                                             </div>
                                         </div>
