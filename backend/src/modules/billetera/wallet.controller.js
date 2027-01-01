@@ -1,10 +1,16 @@
-// Versión Arquitectura: V4.4 - Fix Path collision en projection de obtenerSaldo (eliminado 'billetera.saldo': 1)
+// Versión Arquitectura: V4.5 - Prioridad a colección operativa (conductores/pasajeros), campo canónico 'saldo' y filtro $in mixto (ObjectId + String) en historial
 /**
  * Ubicación: backend/src/modules/billetera/wallet.controller.js
  * Misión: Controlador integral de billetera bajo sintaxis ES Modules nativa con transacciones atómicas ACID
  *         (session.withTransaction), resolución unificada de saldos multirrol, deduplicación estricta por
  *         X-Idempotency-Key en MongoDB, actualización en cascada entre colecciones, revaluación automática de
  *         estado operativo (umbral $2.000 COP), auditoría doble (MongoDB + Firestore) y emisión Socket.io en tiempo real.
+ * Ajustes V4.5:
+ *  - `resolverSaldoUnificado`: prioriza el campo canónico `doc?.saldo` como fuente única de verdad en los modelos.
+ *  - `localizarDocumentosUsuario` y `obtenerSaldo`: priorizan las colecciones operativas (`conductores` / `despachadores` / `pasajeros`)
+ *    sobre la colección maestra `usuarios`, evitando que un saldo viejo/positivo en otra colección sobrescriba el saldo real actual.
+ *  - `obtenerHistorialMovimientos`: construye lista de IDs mixtos (`String` + `ObjectId`) con `$in` para evitar que campos `Mixed` oculten movimientos.
+ *  - `obtenerSaldo`: evita el fallo de `Path collision` en projection (sin `'billetera.saldo': 1`).
  */
 
 import mongoose from 'mongoose';
@@ -43,23 +49,52 @@ const calcularEstadoOperativo = (coleccionOrigen, rolUsuario, saldoNuevo, estado
 };
 
 /**
- * Helper canónico para resolver saldo real multirrol evitando falsos $0 por campos legacy desincronizados.
+ * Helper para construir listas deduplicadas de IDs mixtos (String + ObjectId) para consultas sobre campos Mixed.
+ */
+const construirListaIdsMixtos = (...valores) => {
+    const ids = [];
+    const vistos = new Set();
+
+    valores.forEach((val) => {
+        if (!val) return;
+        const str = String(val).trim();
+        if (!str) return;
+        if (!vistos.has(`str:${str}`)) {
+            vistos.add(`str:${str}`);
+            ids.push(str);
+        }
+        if (mongoose.Types.ObjectId.isValid(str) && !vistos.has(`oid:${str}`)) {
+            vistos.add(`oid:${str}`);
+            ids.push(new mongoose.Types.ObjectId(str));
+        }
+    });
+
+    return ids;
+};
+
+/**
+ * Helper canónico para resolver saldo real multirrol priorizando el campo canónico `doc?.saldo`
+ * como fuente única de verdad en los modelos (evita falsos valores por campos legacy desincronizados).
  */
 const resolverSaldoUnificado = (doc) => {
     if (!doc || typeof doc !== 'object') return 0;
-    const candidatos = [
+
+    // 1. Fuente única de verdad canónica en Conductor, Pasajero y Usuario
+    if (doc?.saldo !== undefined && doc?.saldo !== null && !Number.isNaN(Number(doc.saldo))) {
+        return Math.max(0, Math.round(Number(doc.saldo)));
+    }
+
+    // 2. Respaldo para documentos legacy que no tengan campo raíz `saldo`
+    const candidatosLegacy = [
         doc?.billetera?.saldo,
         doc?.saldoWallet,
-        doc?.saldo,
         doc?.balance,
         typeof doc?.billetera === 'number' ? doc.billetera : undefined
     ]
         .filter((v) => v !== undefined && v !== null && !Number.isNaN(Number(v)))
-        .map((v) => Math.round(Number(v)));
+        .map((v) => Math.max(0, Math.round(Number(v))));
 
-    if (candidatos.length === 0) return 0;
-    const saldoPositivo = candidatos.find((v) => v > 0);
-    return saldoPositivo !== undefined ? saldoPositivo : candidatos[0];
+    return candidatosLegacy.length > 0 ? candidatosLegacy[0] : 0;
 };
 
 /**
@@ -107,7 +142,8 @@ const construirFiltroCascadaUsuarios = (doc) => {
 };
 
 /**
- * Localiza todos los documentos coincidentes en las colecciones del ecosistema y consolida una única fuente de verdad de saldo.
+ * Localiza todos los documentos coincidentes en las colecciones del ecosistema y consolida la fuente de verdad
+ * priorizando estrictamente la colección operativa (conductores -> despachadores -> pasajeros -> usuarios).
  */
 const localizarDocumentosUsuario = async (db, queryFilter, session) => {
     const colecciones = ['conductores', 'despachadores', 'pasajeros', 'usuarios'];
@@ -124,9 +160,8 @@ const localizarDocumentosUsuario = async (db, queryFilter, session) => {
         return { encontrados: [], primario: null, saldoAnterior: 0 };
     }
 
-    // Prioriza el primer documento que tenga saldo positivo; si todos son 0, usa el primero por orden de colección.
-    const conSaldoPositivo = encontrados.find((item) => resolverSaldoUnificado(item.doc) > 0);
-    const primario = conSaldoPositivo || encontrados[0];
+    // Prioriza estrictamente el primer documento por jerarquía operativa (conductores > despachadores > pasajeros > usuarios)
+    const primario = encontrados[0];
     const saldoAnterior = resolverSaldoUnificado(primario.doc);
 
     return { encontrados, primario, saldoAnterior };
@@ -134,6 +169,7 @@ const localizarDocumentosUsuario = async (db, queryFilter, session) => {
 
 /**
  * Obtiene el saldo actual del usuario autenticado o especificado mediante Promise.all y proyección reducida.
+ * Prioriza las colecciones operativas (`conductores` -> `despachadores` -> `pasajeros`) sobre `usuarios`.
  */
 export const obtenerSaldo = async (req, res) => {
     try {
@@ -158,30 +194,34 @@ export const obtenerSaldo = async (req, res) => {
             }
         };
 
-        const [usuarioUid, pasajeroUid, conductorUid] = await Promise.all([
-            db.collection('usuarios').findOne({ uid: targetUserId }, projection),
+        const [conductorUid, despachadorUid, pasajeroUid, usuarioUid] = await Promise.all([
+            db.collection('conductores').findOne({ uid: targetUserId }, projection),
+            db.collection('despachadores').findOne({ uid: targetUserId }, projection),
             db.collection('pasajeros').findOne({ uid: targetUserId }, projection),
-            db.collection('conductores').findOne({ uid: targetUserId }, projection)
+            db.collection('usuarios').findOne({ uid: targetUserId }, projection)
         ]);
 
-        let candidatosDoc = [usuarioUid, pasajeroUid, conductorUid].filter(Boolean);
+        // Orden de prioridad operativo: conductores > despachadores > pasajeros > usuarios
+        let candidatosDoc = [conductorUid, despachadorUid, pasajeroUid, usuarioUid].filter(Boolean);
 
         if (candidatosDoc.length === 0 && mongoose.Types.ObjectId.isValid(targetUserId)) {
             const objectId = new mongoose.Types.ObjectId(targetUserId);
-            const [usuarioId, pasajeroId, conductorId] = await Promise.all([
-                db.collection('usuarios').findOne({ _id: objectId }, projection),
+            const [conductorId, despachadorId, pasajeroId, usuarioId] = await Promise.all([
+                db.collection('conductores').findOne({ _id: objectId }, projection),
+                db.collection('despachadores').findOne({ _id: objectId }, projection),
                 db.collection('pasajeros').findOne({ _id: objectId }, projection),
-                db.collection('conductores').findOne({ _id: objectId }, projection)
+                db.collection('usuarios').findOne({ _id: objectId }, projection)
             ]);
-            candidatosDoc = [usuarioId, pasajeroId, conductorId].filter(Boolean);
+            candidatosDoc = [conductorId, despachadorId, pasajeroId, usuarioId].filter(Boolean);
         }
 
         if (candidatosDoc.length === 0) {
             return res.status(404).json({ success: false, message: 'Usuario no encontrado en los registros del sistema.' });
         }
 
-        const docConSaldo = candidatosDoc.find((d) => resolverSaldoUnificado(d) > 0) || candidatosDoc[0];
-        const saldoActual = resolverSaldoUnificado(docConSaldo);
+        // Fuente de verdad estricta por jerarquía operativa (no por el primer saldo > 0)
+        const docOperativo = candidatosDoc[0];
+        const saldoActual = resolverSaldoUnificado(docOperativo);
 
         return res.status(200).json({
             success: true,
@@ -196,13 +236,16 @@ export const obtenerSaldo = async (req, res) => {
 };
 
 /**
- * Consulta el historial de movimientos financieros del usuario autenticado.
+ * Consulta el historial de movimientos financieros del usuario autenticado usando IDs mixtos ($in String + ObjectId).
  */
 export const obtenerHistorialMovimientos = async (req, res) => {
     try {
-        const uid = req.user?.uid || req.user?.id;
+        const userId = req.user?.id || req.user?._id;
+        const userUid = req.user?.uid;
 
-        if (!uid) {
+        const idsMixtos = construirListaIdsMixtos(userId, userUid);
+
+        if (idsMixtos.length === 0) {
             return res.status(400).json({ success: false, message: 'ID de usuario autenticado no proporcionado.' });
         }
 
@@ -212,7 +255,14 @@ export const obtenerHistorialMovimientos = async (req, res) => {
         }
 
         const historial = await db.collection('historialsaldos')
-            .find({ $or: [{ pasajeroId: uid }, { usuarioId: uid }, { entidadId: uid }, { conductorId: uid }] })
+            .find({
+                $or: [
+                    { pasajeroId: { $in: idsMixtos } },
+                    { usuarioId: { $in: idsMixtos } },
+                    { entidadId: { $in: idsMixtos } },
+                    { conductorId: { $in: idsMixtos } }
+                ]
+            })
             .sort({ createdAt: -1 })
             .limit(100)
             .toArray();

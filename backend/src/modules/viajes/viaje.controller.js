@@ -1,14 +1,18 @@
-// Versión Arquitectura: V20.8 - Blindaje anti-OCUPADO fantasma en aceptarViaje y resolución híbrida viajeId en completarViaje
+// Versión Arquitectura: V20.9 - Sincronización real de saldo en cascada (conductores + usuarios), sin 'balance' en Conductor y filtro $in mixto (ObjectId + String) en obtenerHistorialViajes
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\viajes\viaje.controller.js
  * Misión: Procesar flujos operativos, coordinación logística de viajes, control transaccional de estados,
  *         sincronización con Firestore y delegación contable a la capa de servicio centralizada.
- * Ajustes V20.8:
- *  - `aceptarViaje`: antes de responder 409 `DRIVER_BUSY_OR_OFFLINE`, verifica si `viajeActualId`
- *    corresponde a un viaje realmente activo en MongoDB; si es un estado fantasma (o null/undefined/'disponible'),
- *    permite la toma del nuevo viaje y actualiza limpiamente a `OCUPADO`.
- *  - `completarViaje`: resolución híbrida de `viajeId` (`_id` ObjectId o `viajeId` string de Firestore)
- *    para evitar `CastError` y garantizar la liberación del conductor a `DISPONIBLE`.
+ * Ajustes V20.9:
+ *  - Helpers internos `construirFiltroConductorBase`, `construirFiltroCascadaUsuarios` y `sincronizarSaldoConductorEnColecciones`.
+ *  - `completarViaje`: resolución híbrida de `conductorId`, eliminación de `balance` en ConductorSchema y replicación
+ *    atómica de `saldo`, `saldoWallet` y `'billetera.saldo'` en `conductores` y `usuarios` usando driver nativo.
+ *  - `completarViaje` (Firestore): escritura exacta de `saldo` resultante usando `conductorObj.uid || conductorObj._id`, sin `balance`.
+ *  - `obtenerHistorialViajes`: filtro `$in` con IDs mixtos (`String` + `ObjectId`) y soporte de `req.query.conductorId`.
+ *  - `aceptarViaje`: unificación con `construirFiltroConductorBase(conductorIdStr)`.
+ * Ajustes previos V20.8:
+ *  - `aceptarViaje`: blindaje anti-OCUPADO fantasma.
+ *  - `completarViaje`: resolución híbrida de `viajeId` (`_id` ObjectId o `viajeId` string de Firestore).
  */
 
 import crypto from 'crypto';
@@ -70,6 +74,69 @@ const emitirEventoSocket = (req, sala, evento, payload) => {
     if (io && typeof io.to === 'function') {
         io.to(sala).emit(evento, payload);
     }
+};
+
+// 🛠️ Helpers internos de resolución híbrida y sincronización de saldo (V20.9)
+const construirFiltroConductorBase = (idRaw) => {
+    const idStr = String(idRaw || '').trim();
+    if (!idStr) return { uid: '__none__' };
+    return mongoose.Types.ObjectId.isValid(idStr)
+        ? { $or: [{ _id: new mongoose.Types.ObjectId(idStr) }, { uid: idStr }] }
+        : { uid: idStr };
+};
+
+const construirFiltroCascadaUsuarios = (doc) => {
+    const condiciones = [];
+    if (doc?.uid) condiciones.push({ uid: String(doc.uid) });
+    if (doc?._id) {
+        condiciones.push({ _id: doc._id });
+        condiciones.push({ uid: doc._id.toString() });
+    }
+    if (doc?.email && typeof doc.email === 'string' && doc.email.includes('@')) {
+        condiciones.push({ email: doc.email.trim().toLowerCase() });
+    }
+    return condiciones.length > 0 ? { $or: condiciones } : { uid: '__none__' };
+};
+
+const sincronizarSaldoConductorEnColecciones = async (conductorDoc, saldoNuevo, session, liberar = true) => {
+    const db = mongoose.connection?.db;
+    if (!db || !conductorDoc?._id) return;
+
+    const saldoFinal = Math.max(0, Math.round(Number(saldoNuevo) || 0));
+    const updateConductor = {
+        saldo: saldoFinal,
+        saldoWallet: saldoFinal,
+        'billetera.saldo': saldoFinal,
+        updatedAt: new Date()
+    };
+
+    if (liberar) {
+        updateConductor.estado = 'active';
+        updateConductor.estadoOperativo = 'DISPONIBLE';
+        updateConductor.viajeActualId = null;
+    }
+
+    // Driver nativo para evitar que el hook pre-update de ConductorSchema elimine `saldoWallet` con $unset
+    await db.collection('conductores').updateOne(
+        { _id: conductorDoc._id },
+        { $set: updateConductor },
+        { session }
+    );
+
+    // Replicación atómica en colección `usuarios` (alineado con wallet.controller.js)
+    await db.collection('usuarios').updateMany(
+        construirFiltroCascadaUsuarios(conductorDoc),
+        {
+            $set: {
+                saldo: saldoFinal,
+                balance: saldoFinal,
+                saldoWallet: saldoFinal,
+                'billetera.saldo': saldoFinal,
+                updatedAt: new Date()
+            }
+        },
+        { session }
+    );
 };
 
 // ==================================================================
@@ -333,9 +400,7 @@ export const aceptarViaje = async (req, res, next) => {
     const viajeIdStr = String(viajeId).trim();
     const conductorIdStr = String(conductorId).trim();
 
-    const filtroConductorBase = mongoose.Types.ObjectId.isValid(conductorIdStr)
-        ? { $or: [{ _id: new mongoose.Types.ObjectId(conductorIdStr) }, { uid: conductorIdStr }] }
-        : { uid: conductorIdStr };
+    const filtroConductorBase = construirFiltroConductorBase(conductorIdStr);
 
     const filtroViajeBase = mongoose.Types.ObjectId.isValid(viajeIdStr)
         ? { $or: [{ _id: new mongoose.Types.ObjectId(viajeIdStr) }, { viajeId: viajeIdStr }] }
@@ -743,7 +808,8 @@ export const completarViaje = async (req, res, next) => {
                 throw new Error('El viaje no tiene un conductor asociado para debitar.');
             }
 
-            const conductorObj = await Conductor.findById(conductorId).session(session);
+            const filtroConductor = construirFiltroConductorBase(conductorId);
+            const conductorObj = await Conductor.findOne(filtroConductor).session(session);
             if (!conductorObj) {
                 throw new Error('Conductor no hallado en la base de datos.');
             }
@@ -783,10 +849,11 @@ export const completarViaje = async (req, res, next) => {
                 viaje.tipoComision = categoriaComision;
                 await viaje.save({ session });
 
-                await Conductor.findByIdAndUpdate(
-                    conductorId,
-                    { $set: { estado: 'active', estadoOperativo: 'DISPONIBLE', viajeActualId: null } },
-                    { session }
+                await sincronizarSaldoConductorEnColecciones(
+                    conductorObj,
+                    saldoNuevoConductor,
+                    session,
+                    true
                 );
 
                 await session.commitTransaction();
@@ -809,19 +876,13 @@ export const completarViaje = async (req, res, next) => {
                 const saldoAnterior = Number(conductorObj.saldo) || 0;
                 saldoNuevoConductor = saldoAnterior - comisionConductor;
 
-                // 1. Débito atómico de comisión a Conductor
-                const conductorActualizado = await Conductor.findOneAndUpdate(
-                    { _id: conductorId },
-                    { 
-                        $inc: { saldo: -comisionConductor, balance: -comisionConductor },
-                        $set: { estado: 'active', estadoOperativo: 'DISPONIBLE', viajeActualId: null }
-                    },
-                    { new: true, session }
+                // 1. Débito atómico y sincronización real de saldo (sin `balance` en ConductorSchema)
+                await sincronizarSaldoConductorEnColecciones(
+                    conductorObj,
+                    saldoNuevoConductor,
+                    session,
+                    true
                 );
-
-                if (!conductorActualizado) {
-                    throw new Error('Error al actualizar saldo del conductor.');
-                }
 
                 // 2. Débito de comisión de $500 COP a Despachador y asiento en HistorialSaldo
                 if (comisionDespachador > 0 && viaje.despachadorId) {
@@ -925,9 +986,9 @@ export const completarViaje = async (req, res, next) => {
 
             if (dbFirestore) {
                 const coleccionConductores = FIRESTORE_PATHS?.conductores || 'conductores';
-                dbFirestore.collection(coleccionConductores).doc(String(conductorId)).set({
-                    saldo: FieldValue.increment(-comisionConductor),
-                    balance: FieldValue.increment(-comisionConductor),
+                const conductorFirestoreId = String(conductorObj.uid || conductorObj._id);
+                dbFirestore.collection(coleccionConductores).doc(conductorFirestoreId).set({
+                    saldo: Math.max(0, Math.round(Number(saldoNuevoConductor) || 0)),
                     estado: 'active',
                     estadoOperativo: 'DISPONIBLE',
                     viajeActualId: null,
@@ -1069,18 +1130,51 @@ export const obtenerViajes = async (req, res, next) => {
 export const obtenerHistorialViajes = async (req, res, next) => {
     try {
         const usuarioLogueado = req.usuario || req.user;
-        const { limit = 50, page = 1 } = req.query;
+        const { limit = 50, page = 1, conductorId: conductorIdQuery } = req.query;
         const skip = (Number(page) - 1) * Number(limit);
         const filtro = {};
 
+        const construirListaIdsMixtos = (...valores) => {
+            const ids = [];
+            const vistos = new Set();
+
+            valores.forEach((val) => {
+                if (!val) return;
+                const str = String(val).trim();
+                if (!str) return;
+                if (!vistos.has(`str:${str}`)) {
+                    vistos.add(`str:${str}`);
+                    ids.push(str);
+                }
+                if (mongoose.Types.ObjectId.isValid(str) && !vistos.has(`oid:${str}`)) {
+                    vistos.add(`oid:${str}`);
+                    ids.push(new mongoose.Types.ObjectId(str));
+                }
+            });
+
+            return ids;
+        };
+
         if (usuarioLogueado) {
             const userId = usuarioLogueado.id || usuarioLogueado._id;
+            const userUid = usuarioLogueado.uid;
             const userRole = String(usuarioLogueado.rol || usuarioLogueado.role || '').toLowerCase();
 
             if (userRole === 'conductor') {
-                filtro.conductorId = userId;
+                const idsConductor = construirListaIdsMixtos(userId, userUid, conductorIdQuery);
+                if (idsConductor.length > 0) {
+                    filtro.conductorId = { $in: idsConductor };
+                }
             } else if (userRole === 'pasajero' || userRole === 'usuario') {
-                filtro.pasajeroId = userId;
+                const idsPasajero = construirListaIdsMixtos(userId, userUid);
+                if (idsPasajero.length > 0) {
+                    filtro.pasajeroId = { $in: idsPasajero };
+                }
+            }
+        } else if (conductorIdQuery) {
+            const idsConductor = construirListaIdsMixtos(conductorIdQuery);
+            if (idsConductor.length > 0) {
+                filtro.conductorId = { $in: idsConductor };
             }
         }
 

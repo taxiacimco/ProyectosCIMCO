@@ -1,7 +1,12 @@
-// Versión Arquitectura: V2.9 - Soporte viajeId/metodoPago/despachadorId, enum ampliado y GPS opcional en destino
+// Versión Arquitectura: V2.10 - Alineación de campos contables de cierre con viaje.service.js y soporte híbrido Mixed
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\models\Viaje.js
  * Misión: Esquema de transacciones de despacho logístico con referencias cruzadas indexadas por Subpath Imports.
+ * Ajuste V2.10:
+ *  - Se incorporan como opcionales `montoComision`, `montoFinal` y `fechaFinalizacion` (escritos por `finalizarViajeTransaccional`
+ *    en `viaje.service.js`) para evitar que `strict: true` de Mongoose los descarte al guardar.
+ *  - Se mantiene `conductorId` / `pasajeroId` / `despachadorId` como `Mixed` (String + ObjectId), requiriendo consultas `$in`
+ *    en `obtenerHistorialViajes` para cubrir ambos tipos sin escaneos fallidos.
  * Ajuste V2.9:
  *  - Incorporación de campos viajeId (unique, sparse), despachadorId y metodoPago.
  *  - Coordenadas origen/destino opcionales para evitar ValidationError en sincronización Firestore -> MongoDB.
@@ -22,7 +27,7 @@ const ViajeSchema = new mongoose.Schema({
         required: [true, 'El identificador del pasajero/remitente es obligatorio.']
     },
     conductorId: {
-        type: mongoose.Schema.Types.Mixed, // FUSIÓN ATÓMICA: Soporte Híbrido (String/ObjectId) para pruebas de integración y pasarela
+        type: mongoose.Schema.Types.Mixed, // FUSIÓN ATÓMICA: Soporte Híbrido (String/ObjectId) — consultar con $in en historial
         ref: 'Conductor', // Apunta a la tabla operativa de conductores
         default: null
     },
@@ -72,14 +77,26 @@ const ViajeSchema = new mongoose.Schema({
         type: Number,
         required: [true, 'La tarifa base del servicio es requerida para retrocompatibilidad con el bus.']
     },
+    montoFinal: {
+        type: Number,
+        default: null
+    },
     // 📊 TRAZABILIDAD FINANCIERA TAXIA (Opcional para retrocompatibilidad con viajes históricos)
     comisionCobrada: {
+        type: Number,
+        default: null
+    },
+    montoComision: {
         type: Number,
         default: null
     },
     tipoComision: {
         type: String,
         enum: ['PORCENTAJE_10', 'FIJO_500', null],
+        default: null
+    },
+    fechaFinalizacion: {
+        type: Date,
         default: null
     },
     // 🚦 ESTADO DEL DESPACHO DE ALTO TRÁFICO

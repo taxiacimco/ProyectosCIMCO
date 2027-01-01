@@ -1,13 +1,17 @@
-// Versión Arquitectura: V22.5 - Blindaje saldoRestConfirmadoRef (Anti-10000), Historial Unificado (rides/viajes) con Recarga Manual y Avatar en Header
+// Versión Arquitectura: V22.6 - Fallback Firestore en fetchHistorial cuando REST devuelve [] y prioridad a colección 'viajes' antes de 'rides'
 /**
  * Ubicación: frontend/src/pages/mototaxi/HomeMototaxi.jsx
  * Misión: Dashboard táctico para conductores de Mototaxi con telemetría GPS en tiempo real,
  *          saldo sincronizado en vivo con prioridad REST (MongoDB) y fallback Firestore,
  *          historial multi-estado con recarga manual, aceptación atómica idempotente,
  *          navegación GPS al pasajero, chat en vivo, avatar real en header y CIMCO-UI V9.3.
- * Ajustes V22.5:
+ * Ajustes V22.6:
+ *  - `fetchHistorial`: solo hace `return` si `Array.isArray(viajesRest) && viajesRest.length > 0`.
+ *    Si REST devuelve `[]` o falla, consulta Firestore priorizando primero la colección `'viajes'`
+ *    (`FIRESTORE_PATHS?.viajes || 'viajes'`) y luego `'rides'` (`FIRESTORE_PATHS?.rides || 'rides'`).
+ * Ajustes previos V22.5:
  *  - `saldoRestConfirmadoRef`: impide que un snapshot viejo de Firestore pise el saldo real de MongoDB.
- *  - `fetchHistorial` unificado (`rides` / `viajes`), manejo explícito de `errorHistorial`, contador y botón Actualizar.
+ *  - `fetchHistorial` unificado (`viajes` / `rides`), manejo explícito de `errorHistorial`, contador y botón Actualizar.
  *  - `resolverFotoUsuario` + `formData.fotoUrl` + render de `<img>` en el encabezado y actualización desde `AjustesPerfil`.
  */
 
@@ -740,7 +744,7 @@ export default function HomeMototaxi() {
   };
 
   // ==================================================================
-  // 4. HISTORIAL URBANO RESILIENTE (REST res.data.data + FALLBACK MULTI-ESTADO)
+  // 4. HISTORIAL URBANO RESILIENTE (REST solo si length > 0 + FALLBACK 'viajes' -> 'rides')
   // ==================================================================
   const fetchHistorial = useCallback(async () => {
     const conductorIdTarget = user?.uid || user?.id || user?._id || conductorId;
@@ -760,7 +764,8 @@ export default function HomeMototaxi() {
         res?.data?.viajes ||
         (Array.isArray(res?.data) ? res.data : null);
 
-      if (Array.isArray(viajesRest)) {
+      // Solo retornar de REST si realmente trae registros; si viene [] continúa al fallback Firestore
+      if (Array.isArray(viajesRest) && viajesRest.length > 0) {
         setHistorial(viajesRest);
         setCargandoHistorial(false);
         return;
@@ -775,15 +780,25 @@ export default function HomeMototaxi() {
     }
 
     try {
-      const pathViajes = FIRESTORE_PATHS?.rides || FIRESTORE_PATHS?.viajes || 'rides';
-      const q = query(
-        collection(db, pathViajes),
-        where('conductorId', '==', conductorIdTarget),
-        where('estado', 'in', ['COMPLETADO', 'FINALIZADO', 'finalizado', 'completado'])
-      );
+      const estadosFinalizados = ['COMPLETADO', 'FINALIZADO', 'finalizado', 'completado'];
+      const coleccionesOrden = Array.from(new Set([
+        FIRESTORE_PATHS?.viajes || 'viajes',
+        FIRESTORE_PATHS?.rides || 'rides'
+      ]));
 
-      const snapshot = await getDocs(q);
-      const docs = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
+      let docs = [];
+      for (const pathCol of coleccionesOrden) {
+        const q = query(
+          collection(db, pathCol),
+          where('conductorId', '==', conductorIdTarget),
+          where('estado', 'in', estadosFinalizados)
+        );
+        const snapshot = await getDocs(q);
+        if (!snapshot.empty) {
+          docs = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
+          break;
+        }
+      }
 
       docs.sort((a, b) => {
         const timestampA = a.fechaCreacion?.seconds || a.fechacreacion?.seconds || (a.createdAt ? new Date(a.createdAt).getTime() / 1000 : 0);

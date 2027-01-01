@@ -1,14 +1,18 @@
-// Versión Arquitectura: V13.3 - Soporte res.data.data REST, Filtro Multi-Estado NoSQL, viajeId y Botón de Actualización Manual
+// Versión Arquitectura: V13.4 - Fallback Firestore cuando REST devuelve [], prioridad a colección 'viajes' y filtro flexible de 'tipoServicio' en memoria
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\frontend\src\pages\mototaxi\HistorialMototaxi.jsx
  * Misión: Renderizar la bitácora de rutas completadas en la red de mototaxi consumiendo la API REST de Express/MongoDB
  *        con fallback resiliente a Firestore y ordenamiento en memoria para mitigar ausencias de índices compuestos.
  * Estilo: CIMCO-UI V9.3 Dark Mode Premium Glassmorphism (Acento Cían/Esmeralda).
- * Ajustes V13.3:
+ * Ajustes V13.4:
+ *  - REST solo retorna si `Array.isArray(viajesRest) && viajesRest.length > 0`.
+ *  - Fallback Firestore prioriza `'viajes'` (`FIRESTORE_PATHS?.viajes || 'viajes'`) y luego `'rides'` (`FIRESTORE_PATHS?.rides || 'rides'`).
+ *  - Eliminado `where('tipoServicio', '==', 'mototaxi')` de la consulta Firestore; se aplica filtro flexible en memoria
+ *    (incluye documentos sin `tipoServicio` o con variantes en mayúsculas/minúsculas de `mototaxi`).
+ * Ajustes previos V13.3:
  *  - Botón de sincronización manual en el encabezado junto al contador de rutas.
  *  - Soporte para `viaje.viajeId` además de `id` y `_id` en `key` e identificador visual.
  *  - Formato de moneda explícito `es-CO` en la tarifa recaudada.
- *  - Mantiene V13.2: `res.data.data` REST, filtro `in` multi-estado en Firestore y `origenTexto`/`destinoTexto`.
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -66,7 +70,8 @@ const HistorialMototaxi = () => {
             const res = await api.get(endpoint);
             const viajesRest = res?.data?.viajes || res?.data?.data || (Array.isArray(res?.data) ? res.data : null);
 
-            if (Array.isArray(viajesRest)) {
+            // Solo retornar de REST si realmente trae registros; si viene [] continúa al fallback Firestore
+            if (Array.isArray(viajesRest) && viajesRest.length > 0) {
                 setHistorial(viajesRest);
                 setLoading(false);
                 return;
@@ -75,18 +80,36 @@ const HistorialMototaxi = () => {
             console.warn("⚠️ [CIMCO-HISTORIAL-REST] Fallo en API REST Express, ejecutando respaldo Firestore:", err?.message || err);
         }
 
-        // 🔄 2. FALLBACK SECUNDARIO NOSQL (FIRESTORE) CON ORDENAMIENTO EN MEMORIA
+        // 🔄 2. FALLBACK SECUNDARIO NOSQL (FIRESTORE): prioriza 'viajes' -> 'rides' y filtra 'tipoServicio' en memoria
         try {
-            const pathColeccion = FIRESTORE_PATHS?.rides || FIRESTORE_PATHS?.viajes || 'rides';
-            const q = query(
-                collection(db, pathColeccion),
-                where('conductorId', '==', conductorId),
-                where('estado', 'in', ['COMPLETADO', 'FINALIZADO', 'finalizado', 'completado']),
-                where('tipoServicio', '==', 'mototaxi')
-            );
+            const estadosFinalizados = ['COMPLETADO', 'FINALIZADO', 'finalizado', 'completado'];
+            const coleccionesOrden = Array.from(new Set([
+                FIRESTORE_PATHS?.viajes || 'viajes',
+                FIRESTORE_PATHS?.rides || 'rides'
+            ]));
 
-            const snapshot = await getDocs(q);
-            const docs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            let docs = [];
+            for (const pathColeccion of coleccionesOrden) {
+                const q = query(
+                    collection(db, pathColeccion),
+                    where('conductorId', '==', conductorId),
+                    where('estado', 'in', estadosFinalizados)
+                );
+
+                const snapshot = await getDocs(q);
+                if (!snapshot.empty) {
+                    const docsCol = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+
+                    // Filtro flexible en memoria: incluye documentos sin 'tipoServicio'/'modalidad' o coincidentes con mototaxi
+                    const filtrados = docsCol.filter((v) => {
+                        const tipo = String(v?.tipoServicio || v?.modalidad || '').trim().toLowerCase();
+                        return !tipo || tipo.includes('mototaxi') || tipo === 'moto';
+                    });
+
+                    docs = filtrados.length > 0 ? filtrados : docsCol;
+                    break;
+                }
+            }
 
             // Ordenamiento en memoria para evitar fallos por índices compuestos no provistos en la consola de Firebase
             docs.sort((a, b) => {

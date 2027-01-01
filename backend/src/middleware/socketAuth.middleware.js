@@ -1,13 +1,18 @@
-// Versión Arquitectura: V5.4.0 - Inyección Atómica de Subrol y Access Level en Handshake Socket
+// Versión Arquitectura: V5.4.1 - Sanitización preventiva (.trim + limpieza de comillas) en JWT_SECRET y token de handshake
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\middleware\socketAuth.middleware.js
  * Misión: Interceptar conexiones entrantes de Sockets y validar su autenticidad mediante JWT en la fase de handshake.
- * Ajuste V5.4.0: Inyección atómica de subrol y access_level directamente en la instancia de socket para validación perimetral y soporte de gobernanza en tiempo real.
+ * Ajuste V5.4.1:
+ *  - Sanitización defensiva `.trim().replace(/^["']|["']$/g, '')` sobre `JWT_SECRET` y sobre el token extraído en el handshake
+ *    (eliminando comillas residuales, espacios y prefijo `Bearer ` opcional en `auth.token`).
+ * Ajuste V5.4.0:
+ *  - Inyección atómica de subrol y access_level directamente en la instancia de socket para validación perimetral y soporte de gobernanza en tiempo real.
  */
 
 import jwt from 'jsonwebtoken';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'Cimco_Master_Key_Secret_Tokens_2026_LaJagua';
+const RAW_JWT_SECRET = process.env.JWT_SECRET || 'Cimco_Master_Key_Secret_Tokens_2026_LaJagua';
+const JWT_SECRET = String(RAW_JWT_SECRET).trim().replace(/^["']|["']$/g, '');
 
 export const socketAuthMiddleware = (socket, next) => {
     // 🛡️ GUARDA DE SEGURIDAD PERIMETRAL: Anti-Undefined del socket y handshake
@@ -17,8 +22,11 @@ export const socketAuthMiddleware = (socket, next) => {
         return next(errorContexto);
     }
 
-    // Extrae el token dinámicamente desde la propiedad 'auth' del cliente o de las cabeceras HTTP
-    const token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.split(' ')[1];
+    // Extrae y sanitiza el token dinámicamente desde 'auth' del cliente o desde las cabeceras HTTP
+    const rawToken = socket.handshake.auth?.token || socket.handshake.headers?.authorization || '';
+    const token = typeof rawToken === 'string'
+        ? rawToken.trim().replace(/^Bearer\s+/i, '').trim().replace(/^["']|["']$/g, '').trim()
+        : '';
 
     if (!token || token === 'undefined' || token === 'null') {
         const errorTokenFaltante = new Error('Autenticación rechazada: Token no suministrado en el handshake.');

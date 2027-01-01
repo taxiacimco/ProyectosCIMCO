@@ -1,4 +1,10 @@
-// Versión Arquitectura: V12.5 - Prioridad de Saldo Contable REST (/billetera/saldo) + Fallback en vivo Firestore (wallets/conductores)
+// Versión Arquitectura: V12.6 - Resolución unificada de conductorUid (user?.uid || user?.id || user?._id)
+// Ajustes V12.6:
+//  - Se reemplaza el uso directo de `user?.uid` por `const conductorUid = user?.uid || user?.id || user?._id;`
+//    en `consultarSaldoRest`, el `useEffect` principal, `BotonRecarga` y `TransactionHistory`.
+// Ajustes previos V12.5:
+//  - Prioridad de Saldo Contable REST (/billetera/saldo) + Fallback en vivo Firestore (wallets/conductores).
+
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '@/hooks/useAuth';
 import { db, FIRESTORE_PATHS } from '@/config/firebase';
@@ -36,6 +42,7 @@ const ejecutarLogoutDefensivo = async (logoutFn) => {
 
 const WalletMototaxi = () => {
     const { user, logout } = useAuth();
+    const conductorUid = user?.uid || user?.id || user?._id;
     const [balance, setBalance] = useState(0);
     const [cargando, setCargando] = useState(true);
     const [sincronizandoRest, setSincronizandoRest] = useState(false);
@@ -57,7 +64,7 @@ const WalletMototaxi = () => {
 
     // 🔄 Consulta directa del saldo contable real en MongoDB vía API REST
     const consultarSaldoRest = useCallback(async () => {
-        if (!user?.uid) return;
+        if (!conductorUid) return;
         setSincronizandoRest(true);
         try {
             const currentToken = localStorage.getItem('token') || localStorage.getItem('cimco_token') || user?.token;
@@ -86,19 +93,18 @@ const WalletMototaxi = () => {
             setSincronizandoRest(false);
             setCargando(false);
         }
-    }, [user?.uid, user?.token]);
+    }, [conductorUid, user?.token]);
 
     useEffect(() => {
         let unsubWallet = null;
         let unsubUser = null;
         let unsubConductor = null;
 
-        if (!user?.uid) {
+        if (!conductorUid) {
             setCargando(false);
             return;
         }
 
-        const conductorUid = user.uid;
         let walletExiste = false;
         saldoRestConfirmadoRef.current = false;
 
@@ -227,7 +233,7 @@ const WalletMototaxi = () => {
             if (unsubUser) unsubUser();
             if (unsubConductor) unsubConductor();
         };
-    }, [user?.uid, user?.saldoWallet, user?.billetera?.saldo, user?.saldo, handlePurgaSesion, consultarSaldoRest]);
+    }, [conductorUid, user?.saldoWallet, user?.billetera?.saldo, user?.saldo, handlePurgaSesion, consultarSaldoRest]);
 
     const saldoEfectivo = balance;
 
@@ -303,7 +309,7 @@ const WalletMototaxi = () => {
                     
                     {/* Botonera Operativa Inyectada */}
                     <div className="flex gap-4">
-                        <BotonRecarga usuarioId={user?.uid} rol={user?.role || user?.rol} />
+                        <BotonRecarga usuarioId={conductorUid} rol={user?.role || user?.rol} />
                     </div>
                 </div>
             </div>
@@ -319,7 +325,7 @@ const WalletMototaxi = () => {
                 
                 {/* Contenedor del Historial */}
                 <div className="flex-1 overflow-y-auto pr-1 scrollbar-thin scrollbar-thumb-zinc-700 scrollbar-track-transparent">
-                    <TransactionHistory usuarioId={user?.uid} />
+                    <TransactionHistory usuarioId={conductorUid} />
                 </div>
             </div>
 

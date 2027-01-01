@@ -1,10 +1,12 @@
-// Versión Arquitectura: V21.37 - Integración de Getters Virtuales para Homologación de Billetera y Saldos Multirrol
+// Versión Arquitectura: V21.38 - Remoción de $unset forzado de saldoWallet en hook pre-update
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\models\Conductor.js
  * Misión: Mapeo y normalización de la colección física 'conductores' en MongoDB Atlas.
  * Integridad: Fusión Atómica. Preserva todo el ecosistema previo (Hooks GeoJSON, compatibilidad ES6 Modules,
  * unificación de billetera en 'saldo', índice 2dsphere, estadoAdministrativo, URLs documentales, cifrado Bcrypt anti-doble hashing,
  * método de negocio puedeOperar).
+ * Ajuste V21.38: Se elimina `update.$unset.saldoWallet = ""` forzado en el hook pre(['updateOne', 'findOneAndUpdate', 'updateMany'])
+ * para evitar conflictos y sobrescrituras innecesarias con las sincronizaciones realizadas vía driver nativo en wallet.controller.js.
  * Ajuste V21.37: Adición de propiedades virtuales 'billetera', 'saldoWallet' y 'saldoCredito' para garantizar mapeo continuo
  * de saldos en consultas de administración (/api/admin/usuarios) previniendo valores undefined en serialización.
  */
@@ -310,11 +312,6 @@ ConductorSchema.pre(['updateOne', 'findOneAndUpdate', 'updateMany'], function(ne
         }
         delete update.$set.saldoWallet;
     }
-
-    if (!update.$unset) {
-        update.$unset = {};
-    }
-    update.$unset.saldoWallet = "";
 
     next();
 });

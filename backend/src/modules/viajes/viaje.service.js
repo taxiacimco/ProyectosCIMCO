@@ -1,8 +1,14 @@
-// Versión Arquitectura: V2.2 - Soporte de session ACID inyectada, tipo 'pago_viaje' y trazabilidad categoriaComision
+// Versión Arquitectura: V2.3 - Propagación atómica de saldo hacia 'usuarios' y eliminación de escritura sobre virtual 'billetera' en Conductor
 /**
  * Ubicación: C:\Users\Carlos Fuentes\ProyectosCIMCO\backend\src\modules\viajes\viaje.service.js
  * Misión: Abstraer la lógica contable centralizada, matriz de comisiones por subrol y ejecución de transacciones
  * ACID con Mongoose Session para cobros/abonos en la billetera de Pasajeros, Conductores y Despachadores.
+ * Ajustes V2.3:
+ *  - Helpers internos `construirFiltroCascadaUsuarios` y `propagarSaldoAUsuarios` (driver nativo dentro de la sesión ACID).
+ *  - `procesarPagoWalletTransaccional`: propaga `saldoConductorAcumulado` y `nuevoSaldoPasajero` a la colección `usuarios`.
+ *  - `finalizarViajeTransaccional`: elimina `if (conductorDoc.billetera) conductorDoc.billetera.saldo = ...` (virtual de solo lectura en Conductor.js)
+ *    y propaga `saldoConductorNuevo` y `saldoPasajeroNuevo` a la colección `usuarios` usando driver nativo.
+ *  - Matriz de comisiones intacta (mototaxi = 10%, motocarga = $500, intermunicipal = $0 conductor / $500 despachador).
  */
 
 import mongoose from 'mongoose';
@@ -11,6 +17,46 @@ import Pasajero from '../../models/Pasajero.js';
 import Usuario from '../../models/Usuario.js';
 import Viaje from '../../models/Viaje.js';
 import HistorialSaldo from '../../models/HistorialSaldo.js';
+
+/**
+ * 🛠️ Construye filtro seguro para sincronizar la colección maestra 'usuarios' sin perder referencias entre uid, _id y email.
+ */
+const construirFiltroCascadaUsuarios = (doc) => {
+    const condiciones = [];
+    if (doc?.uid) condiciones.push({ uid: String(doc.uid) });
+    if (doc?._id) {
+        condiciones.push({ _id: doc._id });
+        condiciones.push({ uid: doc._id.toString() });
+    }
+    if (doc?.email && typeof doc.email === 'string' && doc.email.includes('@')) {
+        condiciones.push({ email: doc.email.trim().toLowerCase() });
+    }
+    return condiciones.length > 0 ? { $or: condiciones } : { uid: '__none__' };
+};
+
+/**
+ * 🛠️ Propaga el saldo real actualizado a la colección maestra `usuarios` dentro de la misma sesión ACID.
+ * Usa driver nativo para evitar colisiones con hooks o campos virtuales de solo lectura.
+ */
+const propagarSaldoAUsuarios = async (entidadDoc, saldoNuevo, session) => {
+    const db = mongoose.connection?.db;
+    if (!db || !entidadDoc) return;
+
+    const saldoFinal = Math.max(0, Math.round(Number(saldoNuevo) || 0));
+    await db.collection('usuarios').updateMany(
+        construirFiltroCascadaUsuarios(entidadDoc),
+        {
+            $set: {
+                saldo: saldoFinal,
+                balance: saldoFinal,
+                saldoWallet: saldoFinal,
+                'billetera.saldo': saldoFinal,
+                updatedAt: new Date()
+            }
+        },
+        { session }
+    );
+};
 
 /**
  * 📊 MATRIZ DE COMISIONES POR SUBROL Y TIPOLOGÍA DE SERVICIO
@@ -103,6 +149,7 @@ export const procesarPagoWalletTransaccional = async ({
         const nuevoSaldoPasajero = saldoPasajeroActual - tarifaMonto;
         pasajero.saldo = nuevoSaldoPasajero;
         await pasajero.save({ session: sessionActiva });
+        await propagarSaldoAUsuarios(pasajero, nuevoSaldoPasajero, sessionActiva);
 
         await HistorialSaldo.create([{
             entidadId: pasajero._id,
@@ -170,6 +217,7 @@ export const procesarPagoWalletTransaccional = async ({
 
         conductor.saldo = saldoConductorAcumulado;
         await conductor.save({ session: sessionActiva });
+        await propagarSaldoAUsuarios(conductor, saldoConductorAcumulado, sessionActiva);
 
         // 4. DEDUCCIÓN A DESPACHADOR (Servicios Intermunicipales asignados: $500 COP)
         if (comisionDespachador > 0 && despachadorId) {
@@ -310,8 +358,8 @@ export const finalizarViajeTransaccional = async ({
 
             saldoPasajeroNuevo = saldoPasajeroActual - tarifaMonto;
             pasajeroDoc.saldo = saldoPasajeroNuevo;
-            if (pasajeroDoc.billetera) pasajeroDoc.billetera.saldo = saldoPasajeroNuevo;
             await pasajeroDoc.save({ session });
+            await propagarSaldoAUsuarios(pasajeroDoc, saldoPasajeroNuevo, session);
 
             await HistorialSaldo.create([{
                 entidadId: pasajeroDoc._id,
@@ -365,9 +413,9 @@ export const finalizarViajeTransaccional = async ({
         }
 
         conductorDoc.saldo = saldoConductorNuevo;
-        if (conductorDoc.billetera) conductorDoc.billetera.saldo = saldoConductorNuevo;
         if (conductorDoc.estadisticas) conductorDoc.estadisticas.viajesCompletados = (conductorDoc.estadisticas.viajesCompletados || 0) + 1;
         await conductorDoc.save({ session });
+        await propagarSaldoAUsuarios(conductorDoc, saldoConductorNuevo, session);
 
         // Deducción a Despachador si aplica
         if (comisionDespachador > 0 && despachadorId) {
